@@ -113,6 +113,22 @@ DO $$ BEGIN
     IF ST_Tile('gate_tx',4,3,4) IS NULL THEN RAISE EXCEPTION 'write from output trigger disappeared'; END IF;
 END $$;
 DROP TRIGGER add_source_point ON _gp_tiles_gate_tx;
+-- A rejected publication exposes the committed prepared table and real worker output.
+ALTER TABLE points ADD COLUMN geom_type text DEFAULT 'user-geometry-type';
+ALTER TABLE _gp_tiles_gate_tx ADD CONSTRAINT fail_publish CHECK (z<>4) NOT VALID;
+\set ON_ERROR_STOP off
+SELECT ST_BuildPyramid('points','geom','id','{"name":"gate_tx","sourceSRS":3857,"minZoom":4,"maxZoom":4,"parallel":4,"preparedBuild":true,"attributes":["geom_type"]}');
+\set failure_state :SQLSTATE
+\set ON_ERROR_STOP on
+SELECT 1 / (:'failure_state' = '23514')::int AS prepared_publication_reached;
+DO $$ BEGIN
+    IF to_regclass('gp_gate._gp_prep_gate_tx') IS NULL OR
+       (SELECT count(DISTINCT xmin::text) FROM ONLY _gp_shadow_gate_tx)<2 OR
+       EXISTS (SELECT FROM ONLY _gp_shadow_gate_tx WHERE position(convert_to('user-geometry-type','UTF8') IN mvt)=0)
+       THEN RAISE EXCEPTION 'prepared workers lost the source attribute'; END IF;
+END $$;
+ALTER TABLE _gp_tiles_gate_tx DROP CONSTRAINT fail_publish;
+SELECT ST_BuildPyramid('points','geom','id','{"name":"gate_tx","sourceSRS":3857,"minZoom":4,"maxZoom":4,"parallel":4,"preparedBuild":true,"attributes":["geom_type"]}');
 ALTER TABLE points ADD COLUMN observed timestamptz DEFAULT '2025-01-01 00:00:00+00';
 SET TIME ZONE 'America/New_York';
 SELECT ST_BuildPyramid('points','geom','id','{"name":"gate_tx","sourceSRS":3857,"minZoom":4,"maxZoom":4,"parallel":4,"attributes":["observed"]}');

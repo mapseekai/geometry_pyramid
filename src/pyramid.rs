@@ -24,37 +24,39 @@ fn st_build_pyramid(
     validate_identifier(geom_column)?;
     validate_identifier(fid_column)?;
 
-    let pyramid_name = cfg.name.clone().unwrap_or_else(|| table.to_string());
-    validate_identifier(&pyramid_name)?;
+    let pyramid_name = cfg.name.as_deref().unwrap_or(table);
+    validate_identifier(pyramid_name)?;
 
     // Single source of truth for config invariants (see PyramidConfig::validate).
     cfg.validate()?;
 
     let autonomous = build::autonomous_context();
-    storage::lock_pyramid(&pyramid_name)?;
-    let existing = catalog_meta(&pyramid_name)?;
-    let (source, output) = if let Some(meta) = existing {
-        if meta.source_table != table {
+    storage::lock_pyramid(pyramid_name)?;
+    // A full rebuild replaces the old config, including values accepted by earlier versions.
+    let existing = read_catalog::<storage::Bindings>(pyramid_name)?;
+    let (source, output) = if let Some(bindings) = existing {
+        bindings.validate(pyramid_name)?;
+        if bindings.source_table != table {
             return Err("changing a pyramid's source requires a new registration".into());
         }
         (
-            meta.bindings
+            bindings
                 .source
                 .ok_or("registered source no longer exists")?,
-            meta.bindings
+            bindings
                 .storage
                 .ok_or("registered tile table no longer exists")?,
         )
     } else {
         let source = storage::Relation::lookup(&spi::quote_identifier(table))?
             .ok_or("source relation does not exist")?;
-        (source, storage::create_output(&pyramid_name)?)
+        (source, storage::create_output(pyramid_name)?)
     };
     source.lock()?;
     output.lock_output()?;
     let source_sql = source.sql();
     let src = PyramidSource {
-        name: &pyramid_name,
+        name: pyramid_name,
         source_table: &source_sql,
         geom_column,
         fid_column,
@@ -68,7 +70,7 @@ fn st_build_pyramid(
          ON CONFLICT (pyramid_name) DO UPDATE SET geom_column=EXCLUDED.geom_column,
          fid_column=EXCLUDED.fid_column, config=EXCLUDED.config, built_at=now()",
         &[
-            pyramid_name.as_str().into(),
+            pyramid_name.into(),
             table.into(),
             pg_sys::Oid::from(source.oid).into(),
             pg_sys::Oid::from(output.oid).into(),

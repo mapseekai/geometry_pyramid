@@ -35,8 +35,8 @@ pub(crate) fn generate_tile(
     // pgrx 0.16 SpiError::InvalidPosition panic that occurs when a query with
     // GROUP BY returns 0 rows inside a nested SPI call (pg_extern called via SPI).
     let sql = format!(
-        r#"SELECT ST_AsMVT(features.*, $2, $3, 'geom', 'fid')
-           {pipeline}"#
+        "SELECT ST_AsMVT(features.*, $2, $3, 'tile geom', 'tile id')
+           {pipeline}"
     );
 
     let rect = crate::tile_rect::TileRect {

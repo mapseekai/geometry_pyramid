@@ -13,6 +13,7 @@ pub(crate) struct Relation {
 
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct Bindings {
+    pub source_table: String,
     pub source: Option<Relation>,
     pub storage: Option<Relation>,
     bound: bool,
@@ -54,6 +55,7 @@ impl Relation {
 
     /// Hold the relation across name resolution and use, including concurrent replacement.
     pub fn lock(&self) -> Result<(), DbError> {
+        // SAFETY: the active backend locks a catalog OID for this transaction and rechecks its identity below.
         unsafe { pg_sys::LockRelationOid(self.oid.into(), pg_sys::AccessShareLock as i32) };
         let matches = Spi::get_one_with_args::<bool>(
             "SELECT pg_catalog.to_regclass($1)::oid = $2",

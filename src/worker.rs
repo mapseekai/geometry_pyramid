@@ -3,7 +3,7 @@
 //! transaction is uncommitted — its catalog rows and job rows would be
 //! invisible to workers under MVCC; files are not.
 
-use crate::build::ZoomKnobs;
+use crate::build::{BuildPath, ZoomKnobs};
 use crate::config::PyramidConfig;
 use crate::tile_rect::TileRect;
 use pgrx::bgworkers::{
@@ -13,14 +13,15 @@ use pgrx::bgworkers::{
 use pgrx::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
-use std::ffi::CStr;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// PostgreSQL exports die(SIGNAL_ARGS) with the C signal-handler ABI.
 unsafe extern "C-unwind" {
     // A signal handler must use the raw backend symbol, not pgrx's Rust FFI
     // wrapper (which establishes a panic boundary and is not signal-safe).
@@ -42,10 +43,12 @@ pub(crate) struct Job {
 impl Job {
     pub(crate) fn new(mode: WorkerMode) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Ok(Self {
-            // Capture the effective role, including SET ROLE, rather than the login role.
+            // SAFETY: the connected coordinator has initialized its process-local database OID.
             db_oid: unsafe { pg_sys::MyDatabaseId }.to_u32(),
+            // SAFETY: the coordinator has an active session, including its current effective role.
             user_oid: unsafe { pg_sys::GetUserId() }.to_u32(),
             #[cfg(not(any(feature = "pg17", feature = "pg18")))]
+            // SAFETY: the connected coordinator completed authentication before entering SQL.
             login_oid: unsafe { pg_sys::GetAuthenticatedUserId() }.to_u32(),
             search_path: Spi::get_one("SELECT current_setting('search_path')")?
                 .ok_or("search_path is unavailable")?,
@@ -68,8 +71,7 @@ impl Job {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum WorkerMode {
-    /// Execute one SQL script in an autonomous (separately committed)
-    /// transaction. Used to create the shadow table for parallel builds.
+    #[cfg(any(test, feature = "pg_test"))]
     ExecSql {
         sql: String,
     },
@@ -102,45 +104,26 @@ pub(crate) fn job_filename(backend_pid: u32, idx: u32) -> String {
     format!("gp_{backend_pid}_{idx}.json")
 }
 
-/// $PGDATA/gp_tmp — created on demand. Must only be called inside a backend
-/// or background-worker process, where `pg_sys::DataDir` is initialized; the
-/// assertion guards against misuse from early `_PG_init`.
-pub(crate) fn job_dir() -> PathBuf {
-    let datadir = unsafe {
-        let ptr = pg_sys::DataDir;
-        assert!(
-            !ptr.is_null(),
-            "DataDir is NULL — job_dir called outside backend context"
-        );
-        CStr::from_ptr(ptr as *const _)
-            .to_string_lossy()
-            .into_owned()
-    };
-    PathBuf::from(datadir).join("gp_tmp")
+/// Both coordinator and worker processes start in the cluster data directory.
+pub(crate) fn job_dir() -> &'static Path {
+    Path::new("gp_tmp")
 }
 
-/// Write a job file, clearing any stale `.done`/`.err` status. The caller
-/// MUST write the job BEFORE starting the worker that reads it: the worker
-/// opens the file by name, so an overwrite after it has opened would not be
-/// observed.
-pub(crate) fn write_job(
-    filename: &str,
-    job: &Job,
-) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
-    let dir = job_dir();
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(filename);
-    let _ = fs::remove_file(path.with_extension("done"));
-    let _ = fs::remove_file(path.with_extension("err"));
-    fs::write(&path, serde_json::to_vec(job)?)?;
-    Ok(path)
-}
-
-pub(crate) fn cleanup_job(path: &Path) {
-    let _ = fs::remove_file(path);
-    for extension in ["done", "err", "status"] {
-        let _ = fs::remove_file(path.with_extension(extension));
+fn cleanup_job(path: &Path) -> io::Result<()> {
+    for extension in ["done", "err", "status", "json"] {
+        let file = path.with_extension(extension);
+        match fs::remove_file(&file) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("remove {}: {e}", file.display()),
+                ))
+            }
+        }
     }
+    Ok(())
 }
 
 fn publish_status(path: &Path, extension: &str, message: &[u8]) -> std::io::Result<()> {
@@ -245,6 +228,7 @@ pub extern "C-unwind" fn gp_worker_main(_arg: pg_sys::Datum) {
     // The pgrx SIGTERM handler only sets a shutdown flag for cooperative loops.
     // These workers execute SQL: use the backend handler so CHECK_FOR_INTERRUPTS
     // cancels a long query (including pg_sleep) and rolls its transaction back.
+    // SAFETY: this worker installs PostgreSQL's own signal-safe die handler before running SQL.
     unsafe {
         #[cfg(not(feature = "pg18"))]
         pg_sys::pqsignal(pg_sys::SIGTERM as i32, Some(backend_die));
@@ -283,6 +267,7 @@ pub extern "C-unwind" fn gp_worker_main(_arg: pg_sys::Datum) {
         if connection_user == 0 {
             return Err("worker job has no connection user".into());
         }
+        // SAFETY: initialize this worker's connection once, before SPI, using OIDs from the coordinator.
         unsafe {
             pg_sys::BackgroundWorkerInitializeConnectionByOid(
                 pg_sys::Oid::from(job.db_oid),
@@ -291,6 +276,7 @@ pub extern "C-unwind" fn gp_worker_main(_arg: pg_sys::Datum) {
             );
         }
         #[cfg(not(any(feature = "pg17", feature = "pg18")))]
+        // SAFETY: connected as the authenticated user, switch within a transaction before any job SQL.
         BackgroundWorker::transaction(|| unsafe {
             let user = pg_sys::Oid::from(job.user_oid);
             pg_sys::SetSessionAuthorization(user, pg_sys::superuser_arg(user));
@@ -309,6 +295,7 @@ pub extern "C-unwind" fn gp_worker_main(_arg: pg_sys::Datum) {
         let message = report.message().to_owned();
         // Do not return to SPI in an aborted transaction or accidentally commit
         // work preceding the ERROR. This worker exits after writing its status.
+        // SAFETY: the error belongs to this backend, which exits without entering SPI again.
         unsafe { pg_sys::AbortCurrentTransaction() };
         Err(message.into())
     })
@@ -330,6 +317,7 @@ fn run_job(job: &Job) -> Result<(), Box<dyn Error + Send + Sync>> {
             job.apply_settings()?;
             crate::shadow::create(table, ddl)
         }),
+        #[cfg(any(test, feature = "pg_test"))]
         WorkerMode::ExecSql { sql } => {
             let result: Result<(), pgrx::spi::Error> = BackgroundWorker::transaction(|| {
                 job.apply_settings()?;
@@ -363,18 +351,15 @@ fn run_job(job: &Job) -> Result<(), Box<dyn Error + Send + Sync>> {
             let prepared = prepared_table
                 .as_ref()
                 .map(|t| crate::prepared::PreparedBuildSource::new(t.clone(), true));
+            let path = match prepared.as_ref() {
+                Some(p) if *feature_driven => BuildPath::FeatureDriven(p),
+                Some(p) => BuildPath::Prepared(p),
+                None => BuildPath::Source,
+            };
             for rect in strips {
                 let result: Result<i64, pgrx::spi::Error> = BackgroundWorker::transaction(|| {
                     job.apply_settings()?;
-                    crate::build::build_zoom_level_dispatch(
-                        src,
-                        storage_table,
-                        rect,
-                        knobs,
-                        prepared.as_ref(),
-                        false, // feature_major_points: never farmed to workers
-                        *feature_driven,
-                    )
+                    crate::build::build_zoom_level_dispatch(src, storage_table, rect, knobs, path)
                 });
                 result?;
             }
@@ -387,53 +372,76 @@ fn run_job(job: &Job) -> Result<(), Box<dyn Error + Send + Sync>> {
 /// ERROR unwinding stop the worker before removing files it might still write.
 pub(crate) struct WorkerJob {
     path: PathBuf,
-    handle: Option<DynamicBackgroundWorker>,
+    state: WorkerState,
+}
+
+enum WorkerState {
+    FilesOnly,
+    Running(DynamicBackgroundWorker),
+    Finished,
 }
 
 impl WorkerJob {
-    pub(crate) fn start(filename: &str, job: &Job) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let path = write_job(filename, job)?;
-        let mut worker = Self { path, handle: None };
-        worker.handle = Some(spawn(filename)?);
-        Ok(worker)
+    /// A full worker registry permits an inline fallback. IPC failures abort the round.
+    pub(crate) fn start(
+        filename: &str,
+        job: &Job,
+    ) -> Result<Option<Self>, Box<dyn Error + Send + Sync>> {
+        let dir = job_dir();
+        fs::create_dir_all(dir)?;
+        let path = dir.join(filename);
+        cleanup_job(&path)?;
+        let mut worker = Self {
+            path,
+            state: WorkerState::FilesOnly,
+        };
+        fs::write(&worker.path, serde_json::to_vec(job)?)?;
+        let Ok(handle) = BackgroundWorkerBuilder::new("geometry_pyramid worker")
+            .set_function("gp_worker_main")
+            .set_library("geometry_pyramid")
+            .set_extra(filename)
+            // SAFETY: this coordinator backend registered its notification PID at startup.
+            .set_notify_pid(unsafe { pg_sys::MyProcPid })
+            .enable_spi_access()
+            .load_dynamic()
+        else {
+            worker.remove_files()?;
+            return Ok(None);
+        };
+        worker.state = WorkerState::Running(handle);
+        Ok(Some(worker))
+    }
+
+    fn remove_files(&mut self) -> io::Result<()> {
+        cleanup_job(&self.path)?;
+        self.state = WorkerState::Finished;
+        Ok(())
     }
 }
 
 impl Drop for WorkerJob {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            // Cleanup also runs while unwinding a query cancellation. Defer a
-            // second interrupt until the child has stopped, avoiding a double
-            // panic and preventing it from racing the next build.
-            unsafe { pg_sys::InterruptHoldoffCount += 1 };
-            let _ = handle.terminate().wait_for_shutdown();
-            unsafe { pg_sys::InterruptHoldoffCount -= 1 };
+        match std::mem::replace(&mut self.state, WorkerState::Finished) {
+            WorkerState::Finished => return,
+            WorkerState::FilesOnly => (),
+            WorkerState::Running(handle) => {
+                // SAFETY: this backend defers further cancellation until its child has stopped.
+                unsafe { pg_sys::InterruptHoldoffCount += 1 };
+                let _ = handle.terminate().wait_for_shutdown();
+                // SAFETY: release exactly the holdoff acquired above in this same backend.
+                unsafe { pg_sys::InterruptHoldoffCount -= 1 };
+            }
         }
-        cleanup_job(&self.path);
+        let _ = cleanup_job(&self.path);
     }
 }
 
-/// Spawn one dynamic worker for an already-written job file. Returns the
-/// handle, or Err when no worker slot is available (caller degrades to
-/// inline execution).
-pub(crate) fn spawn(
-    filename: &str,
-) -> Result<DynamicBackgroundWorker, Box<dyn Error + Send + Sync>> {
-    BackgroundWorkerBuilder::new("geometry_pyramid worker")
-        .set_function("gp_worker_main")
-        .set_library("geometry_pyramid")
-        .set_extra(filename)
-        .set_notify_pid(unsafe { pg_sys::MyProcPid })
-        .enable_spi_access()
-        .load_dynamic()
-        .map_err(|e| format!("failed to register background worker: {e:?}").into())
-}
-
 fn run_autonomous(mode: WorkerMode, timeout_ms: i64) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let filename = job_filename(unsafe { pg_sys::MyProcPid } as u32, next_job_idx());
+    let filename = job_filename(std::process::id(), next_job_idx());
     let job = Job::new(mode)?;
-    let worker = WorkerJob::start(&filename, &job)?;
-    wait_for(slice::from_ref(&worker), timeout_ms)
+    let mut worker =
+        WorkerJob::start(&filename, &job)?.ok_or("failed to register background worker")?;
+    wait_for(slice::from_mut(&mut worker), timeout_ms)
 }
 
 pub(crate) fn create_stage(
@@ -469,33 +477,33 @@ pub(crate) fn exec_sql_autonomous(sql: &str) -> Result<(), Box<dyn Error + Send 
 ///
 /// A stopped worker without a status file is an error even with no timeout.
 pub(crate) fn wait_for(
-    workers: &[WorkerJob],
+    workers: &mut [WorkerJob],
     timeout_ms: i64,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let started = Instant::now();
     let mut poll = Duration::from_millis(2);
     loop {
         let mut pending = 0usize;
-        for worker in workers {
-            let p = &worker.path;
-            let err_path = p.with_extension("err");
-            if err_path.exists() {
-                let msg = fs::read_to_string(&err_path)?;
-                return Err(format!("worker failed: {msg}").into());
-            }
-            if p.with_extension("done").exists() {
+        for worker in &mut *workers {
+            let WorkerState::Running(handle) = &worker.state else {
                 continue;
-            }
-            match worker.handle.as_ref().expect("started worker").pid() {
+            };
+            match handle.pid() {
                 Ok(_) | Err(BackgroundWorkerStatus::NotYetStarted) => pending += 1,
                 Err(BackgroundWorkerStatus::Stopped) => {
-                    // Status may have been written between our first file check
-                    // and observing process shutdown. Recheck after shutdown.
-                    if let Ok(msg) = fs::read_to_string(&err_path) {
-                        return Err(format!("worker failed: {msg}").into());
+                    worker.state = WorkerState::FilesOnly;
+                    match fs::read_to_string(worker.path.with_extension("err")) {
+                        Ok(msg) => return Err(format!("worker failed: {msg}").into()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(e.into()),
                     }
-                    if !p.with_extension("done").exists() {
-                        return Err("worker exited without reporting completion".into());
+                    match fs::read(worker.path.with_extension("done")) {
+                        Ok(bytes) if bytes == b"ok" => worker.remove_files()?,
+                        Ok(_) => return Err("invalid worker completion status".into()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            return Err("worker exited without reporting completion".into())
+                        }
+                        Err(e) => return Err(e.into()),
                     }
                 }
                 Err(status) => return Err(format!("worker unavailable: {status:?}").into()),

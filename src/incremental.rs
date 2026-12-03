@@ -33,7 +33,7 @@ pub fn update(
         geom = src.geom_column,
         source = src.source_table,
     );
-    let Some(arr) = build::bbox_from_query(&inner, &[src.cfg.tile_srs.into()])? else {
+    let Some(bbox) = build::bbox_from_query(&inner, &[src.cfg.tile_srs.into()])? else {
         notice!(
             "geometry_pyramid: where_clause matched no rows; pyramid '{}' unchanged",
             src.name
@@ -41,7 +41,7 @@ pub fn update(
         return Ok(0);
     };
 
-    rebuild_extent(src, output, arr[0], arr[1], arr[2], arr[3])
+    rebuild_extent(src, output, bbox)
 }
 
 /// Rebuild every tile intersecting the given tile-SRS bbox, across
@@ -50,16 +50,13 @@ pub fn update(
 pub(crate) fn rebuild_extent(
     src: PyramidSource,
     output: &Relation,
-    xmin_m: f64,
-    ymin_m: f64,
-    xmax_m: f64,
-    ymax_m: f64,
+    bbox: build::Bbox,
 ) -> Result<i64, Box<dyn Error + Send + Sync>> {
     let storage_table = output.sql();
     let mut rebuilt: i64 = 0;
     for z in src.cfg.min_zoom..=src.cfg.max_zoom {
         let started = Instant::now();
-        let rect = build::build_rect(src.cfg, z, (xmin_m, ymin_m, xmax_m, ymax_m));
+        let rect = build::build_rect(src.cfg, z, bbox);
         let (saved, _) = crate::stats::effective_knobs(src, z)?;
         if src.cfg.tile_size_budget_bytes > 0 && saved.is_none() {
             return build::rebuild_local(src, output);
@@ -119,7 +116,7 @@ pub fn update_extent(
     // edges. ST_MakeEnvelope normalizes min/max; bbox_from_query's CASE→NULL
     // guard turns a NULL transform result into a no-op Ok(0).
     let inner = "SELECT ST_Transform(ST_MakeEnvelope($1,$2,$3,$4,$5), $6) AS g";
-    let Some(arr) = build::bbox_from_query(
+    let Some(bbox) = build::bbox_from_query(
         inner,
         &[
             xmin.into(),
@@ -139,5 +136,5 @@ pub fn update_extent(
     if srid != 3857 && !canonical_geographic {
         return build::rebuild_local(src, output);
     }
-    rebuild_extent(src, output, arr[0], arr[1], arr[2], arr[3])
+    rebuild_extent(src, output, bbox)
 }

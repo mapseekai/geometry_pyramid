@@ -52,7 +52,6 @@ pub const MAX_TILE_SIZE: u32 = 16384;
 /// with a clean serde error — the same outcome as the previous `.ok_or` guards.
 #[derive(Debug, Deserialize)]
 pub struct CatalogRow {
-    pub source_table: String,
     pub geom_column: String,
     pub fid_column: String,
     pub config: PyramidConfig,
@@ -354,9 +353,7 @@ impl PyramidConfig {
     /// — `ST_BuildPyramid` calls it once instead of scattering the checks.
     ///
     /// # Errors
-    /// Returns a message describing the first violated invariant:
-    /// `minZoom <= maxZoom`, `maxZoom <= MAX_ZOOM_LIMIT`, `0 < tileSize <=
-    /// MAX_TILE_SIZE`, and `tileExtend < tileSize`.
+    /// Returns the first invalid configuration field or conflicting build rule.
     pub fn validate(&self) -> Result<(), String> {
         if self.tile_srs != 3857 {
             return Err(
@@ -392,6 +389,23 @@ impl PyramidConfig {
                 "tileExtend ({}) must be < tileSize ({})",
                 self.tile_extend, self.tile_size
             ));
+        }
+        if !(0.0..=1.0).contains(&self.drop_rate) {
+            return Err("dropRate must be between 0 and 1".into());
+        }
+        for (name, value) in [
+            ("simplifyPixels", self.simplify_pixels),
+            ("minFeatureSizePixels", self.min_feature_size_px),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("{name} must be finite and >= 0"));
+            }
+        }
+        if self.tile_size_budget_bytes < 0 {
+            return Err("tileSizeBudgetBytes must be >= 0".into());
+        }
+        if self.build_timeout_ms < 0 {
+            return Err("buildTimeoutMs must be >= 0".into());
         }
         for (k, rule) in self.build_rules.iter().enumerate() {
             if rule.min_zoom > rule.max_zoom {
@@ -605,6 +619,25 @@ mod tests {
     #[test]
     fn validate_accepts_defaults() {
         assert!(PyramidConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn numeric_limits_accept_zero_and_reject_nonfinite_values() {
+        let mut cfg = PyramidConfig {
+            drop_rate: 0.0,
+            simplify_pixels: 0.0,
+            min_feature_size_px: 0.0,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+        cfg.drop_rate = f64::NAN;
+        assert!(cfg.validate().unwrap_err().contains("dropRate"));
+        cfg.drop_rate = 1.0;
+        cfg.simplify_pixels = f64::INFINITY;
+        assert!(cfg.validate().unwrap_err().contains("simplifyPixels"));
+        cfg.simplify_pixels = 0.0;
+        cfg.min_feature_size_px = f64::NAN;
+        assert!(cfg.validate().unwrap_err().contains("minFeatureSizePixels"));
     }
 
     #[test]

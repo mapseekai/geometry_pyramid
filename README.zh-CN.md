@@ -439,11 +439,12 @@ COMMIT;
 | `minZoom` | integer | `0` | 0 ~ 24 | 金字塔物化起始层级（包含） |
 | `maxZoom` | integer | `18` | 0 ~ 24 | 金字塔物化终止层级（包含）；别名 `maxLevel` |
 | `tileSize` | integer | `4096` | 1 ~ 16384 | MVT 内部矢量坐标网格大小（Extent） |
-| `tileExtend` | integer | `8` | 0 ~ tileSize | 瓦片四周外扩 Buffer 像素大小，防止切片接缝处图标与注记被裁剪 |
+| `tileExtend` | integer | `8` | 0 ≤ 值 < tileSize | 瓦片四周外扩 Buffer 像素大小，防止切片接缝处图标与注记被裁剪 |
 | `attributes` | string[] | `[]` | 数组 | 写入 MVT Feature 属性表的源表字段名列表 |
 | `dynamicBeyondMaxZoom` | boolean | `true` | true / false | 请求层级超出 `maxZoom` 时是否允许实时切片兜底 |
 | `splitSize` | integer | `0` | ≥ 0 | 稀疏瓦片延迟切片阈值。0 表示物化所有非空瓦片；>0 时要素数低于该值的瓦片改为请求时实时生成 |
 | `parallel` | integer | `1` | 0 ~ 32 | 构建并发度。1 为单进程串行；0 为系统自动判定；>1 启动后台 Worker 并发构建 |
+| `buildTimeoutMs` | integer | `0` | ≥ 0 | 每个缩放级别的一轮构建或并行预处理等待后台进程的毫秒数。0 表示关闭此超时 |
 | `preparedBuild` | boolean | `false` | true / false | 切片前是否预先投影并物化源数据，推荐大数据集开启 |
 | `featureDrivenEnum` | boolean | `false` | true / false | 是否启用基于要素包围盒的瓦片网格枚举（需 `preparedBuild: true`） |
 | `featureMajorPoints` | boolean | `false` | true / false | 针对海量纯 POINT 图层的稀疏按要素切片路径 |
@@ -452,6 +453,8 @@ COMMIT;
 | `dropRate` | float | `1.0` | 0.0 ~ 1.0 | 基础点抽稀保留率（1.0 为保留 100%） |
 | `tileSizeBudgetBytes` | integer | `0` | ≥ 0 | 单瓦片未压缩体积预算上限（字节），超出时触发自适应抽稀重试（不可与 `parallel > 1` 共用） |
 | `buildRules` | object[]| `[]` | 规则数组 | 逐层级精细化过滤、采样与网格控制规则（见操作说明第4节） |
+
+如果旧金字塔保存了越界参数，可以沿用原金字塔名和源表，向 `ST_BuildPyramid` 传入修正后的完整配置。重建失败时，之前的瓦片会保留。
 
 ---
 

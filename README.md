@@ -431,11 +431,12 @@ Supported options for the `config_json` argument in `ST_BuildPyramid`:
 | `minZoom` | integer | `0` | 0 ~ 24 | Minimum materialized zoom level (inclusive) |
 | `maxZoom` | integer | `18` | 0 ~ 24 | Maximum materialized zoom level (inclusive); alias `maxLevel` |
 | `tileSize` | integer | `4096` | 1 ~ 16384 | Internal MVT coordinate extent |
-| `tileExtend` | integer | `8` | 0 ~ tileSize | Buffer around tile edges to prevent edge clipping |
+| `tileExtend` | integer | `8` | 0 ≤ value < tileSize | Buffer around tile edges to prevent edge clipping |
 | `attributes` | string[] | `[]` | Array | Source column names to encode into MVT attributes |
 | `dynamicBeyondMaxZoom` | boolean | `true` | true / false | Fall back to live slicing when zoom > maxZoom |
 | `splitSize` | integer | `0` | ≥ 0 | Sparse tile threshold. 0 materializes all non-empty tiles; >0 defers sparse tiles to live slicing |
 | `parallel` | integer | `1` | 0 ~ 32 | Build concurrency (0 = auto, 1 = serial, >1 = worker pool) |
+| `buildTimeoutMs` | integer | `0` | ≥ 0 | Milliseconds to wait for workers in a zoom round or for parallel source preparation. 0 disables this timeout |
 | `preparedBuild` | boolean | `false` | true / false | Pre-transform source geometries before slicing |
 | `featureDrivenEnum` | boolean | `false` | true / false | Enumerate candidate tiles from feature bounding boxes |
 | `featureMajorPoints` | boolean | `false` | true / false | Accelerated sparse path for pure Point geometries |
@@ -444,6 +445,8 @@ Supported options for the `config_json` argument in `ST_BuildPyramid`:
 | `dropRate` | float | `1.0` | 0.0 ~ 1.0 | Point retention rate (1.0 = retain 100%) |
 | `tileSizeBudgetBytes` | integer | `0` | ≥ 0 | Target uncompressed MVT byte budget (disallows `parallel > 1`) |
 | `buildRules` | object[]| `[]` | Array | Per-zoom filtering, attributes, sampling, and point grids |
+
+If an older pyramid contains an out-of-range value, call `ST_BuildPyramid` with the same pyramid name and source table and a corrected full configuration. A failed rebuild preserves the previous tiles.
 
 ---
 

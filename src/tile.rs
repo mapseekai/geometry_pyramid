@@ -1,10 +1,8 @@
-//! Tile fetch surface. Returns MVT bytes for a (z, x, y) tile, or NULL when
-//! the pyramid does not have that tile materialized (or the request is outside
-//! the configured range or the pyramid is unknown).
+//! Fetch MVT bytes for a tile, slicing the source when the configuration calls for it.
 //!
 //! Hybrid lookup strategy:
 //!   • z < minZoom              → NULL
-//!   • minZoom ≤ z ≤ maxZoom   → read the registered materialized table
+//!   • minZoom ≤ z ≤ maxZoom   → read storage, slicing missing tiles when splitSize > 0
 //!   • z > maxZoom              → on-demand slice via `crate::dynamic::generate_tile`
 //!                                when `dynamicBeyondMaxZoom = true`, else NULL
 //!   • unknown pyramid          → NULL (catalog-first; never touches storage)
@@ -15,10 +13,9 @@ use std::error::Error;
 /// `ST_Tile(pyramid_name, z, x, y) -> bytea`
 ///
 /// Returns the MVT-encoded tile for the given pyramid at zoom `z`, column
-/// `x`, row `y`. Returns NULL for empty/sparse cells, tiles outside the
-/// configured zoom range, or unknown pyramids. Slices tiles beyond
-/// `maxZoom` on-demand from the source table when `dynamicBeyondMaxZoom`
-/// is enabled (default: true).
+/// `x`, row `y`. Within the configured zoom range, a storage miss is sliced
+/// on demand when `splitSize > 0`. Beyond `maxZoom`, `dynamicBeyondMaxZoom`
+/// enables slicing. Empty cells, disabled zooms and unknown pyramids return NULL.
 #[pg_extern(name = "st_tile")]
 fn st_tile(
     name: &str,

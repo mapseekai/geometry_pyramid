@@ -54,10 +54,7 @@ pub(crate) fn prepare_source_for_build(
     src: PyramidSource<'_>,
     options: PreparedBuildOptions,
 ) -> Result<PreparedBuildSource, Box<dyn Error + Send + Sync>> {
-    let table = prepared_table_name(
-        unsafe { pg_sys::MyProcPid } as u32,
-        crate::worker::next_job_idx(),
-    );
+    let table = prepared_table_name(std::process::id(), crate::worker::next_job_idx());
     let table = format!("pg_temp.{table}");
     let attrs_inner = format!(
         "{}{}",

@@ -150,6 +150,73 @@ mod tests {
     }
 
     #[pg_test]
+    fn user_attribute_names_survive_every_build_path() {
+        Spi::run("CREATE EXTENSION IF NOT EXISTS postgis;
+            CREATE TABLE attr_source AS SELECT id, ST_SetSRID(ST_Point(lon,lat),4326)::geometry(Point,4326) AS location,
+            'source type'::text AS geom_type, 17 AS fid, 'tag'::text AS geom, id AS geom_tile,
+            id AS tile_x, id AS original, id AS x, true AS _gp_rule_0, id AS _gp_sample_0_1
+            FROM (VALUES (7,-100,40),(9,100,-40)) t(id,lon,lat)").unwrap();
+        let expected = decoded_mvt_features(&tile_bytes(
+            "SELECT ST_AsMVT(f,'attrs',4096,'shape','id') FROM
+             (SELECT ST_AsMVTGeom(ST_Transform(location,3857),ST_TileEnvelope(0,0,0),4096,8,true) AS shape,
+              id, geom_type, fid, _gp_rule_0 FROM attr_source) f"
+        ));
+        assert_eq!(expected.len(), 2);
+        let mut baseline = None;
+        for (prepared, points, driven, split) in [
+            (false, false, false, 0),
+            (true, false, false, 0),
+            (true, true, false, 0),
+            (true, false, true, 0),
+            (true, false, false, 10),
+        ] {
+            let config = serde_json::json!({
+                "name":"attrs", "maxZoom":4, "preparedBuild":prepared, "featureMajorPoints":points,
+                "featureMajorMinZoom":0, "featureDrivenEnum":driven, "splitSize":split,
+                "attributes":["geom_type","fid","geom","geom_tile","tile_x","original","x","_gp_sample_0_1"],
+                "buildRules":[{"minZoom":0,"maxZoom":0,"attrFields":["geom_type","fid","_gp_rule_0"],
+                    "filter":"id > 0","pointGrid":{"cellPixels":8},"sample":{"rate":100,"key":["fid","x"]}}]
+            });
+            Spi::run_with_args(
+                "SELECT ST_BuildPyramid('attr_source','location','id',$1)",
+                &[config.to_string().into()],
+            )
+            .unwrap();
+            assert_eq!(
+                decoded_mvt_features(&tile_bytes("SELECT ST_Tile('attrs',0,0,0)")),
+                expected
+            );
+            let dynamic = decoded_mvt_features(&tile_bytes("SELECT ST_Tile('attrs',5,7,12)"));
+            assert_eq!(dynamic.len(), 1);
+            assert_eq!(dynamic[0].0, 7);
+            let keys: Vec<_> = dynamic[0].3.iter().map(|(key, _)| key.as_slice()).collect();
+            assert_eq!(
+                keys,
+                [
+                    "_gp_sample_0_1",
+                    "fid",
+                    "geom",
+                    "geom_tile",
+                    "geom_type",
+                    "original",
+                    "tile_x",
+                    "x"
+                ]
+                .map(str::as_bytes)
+            );
+            let stored = decoded_stored_tiles("attrs");
+            if split > 0 {
+                assert!(stored.is_empty());
+            } else if let Some(reference) = &baseline {
+                assert_eq!(&stored, reference);
+            } else {
+                assert!(stored.keys().any(|(z, _, _)| *z == 4));
+                baseline = Some(stored);
+            }
+        }
+    }
+
+    #[pg_test]
     fn feature_major_points_buffer_semantics_match_prepared() {
         Spi::run("CREATE EXTENSION IF NOT EXISTS postgis").unwrap();
         // Offsets from the z=2 central corner are in MVT pixels. Include exact
@@ -280,9 +347,7 @@ mod tests {
                 "_gp_tiles_eval_once",
                 &rect,
                 &knobs,
-                Some(&prepared),
-                false,
-                true
+                crate::build::BuildPath::FeatureDriven(&prepared),
             )
             .unwrap(),
             1
@@ -993,7 +1058,7 @@ mod tests {
         Spi::run(&format!(
             "CREATE EVENT TRIGGER gp_index_{} ON ddl_command_end WHEN TAG IN ('CREATE INDEX')
                    EXECUTE FUNCTION pg_temp.record_index()",
-            unsafe { pgrx::pg_sys::MyProcPid }
+            std::process::id()
         ))
         .unwrap();
     }
@@ -1078,7 +1143,8 @@ mod tests {
             "DO $$ BEGIN \
                PERFORM ST_BuildPyramid('_gp_atomic','geom','gid', \
                  '{\"minZoom\":0,\"maxZoom\":1,\"attributes\":[\"no_such_col\"]}'); \
-             EXCEPTION WHEN others THEN NULL; END $$",
+             RAISE EXCEPTION 'rebuild unexpectedly succeeded'; \
+             EXCEPTION WHEN undefined_column THEN NULL; END $$",
         )
         .unwrap();
 
@@ -1095,6 +1161,51 @@ mod tests {
 
         Spi::run("SELECT ST_DropPyramid('_gp_atomic')").unwrap();
         Spi::run("DROP TABLE _gp_atomic").unwrap();
+    }
+
+    #[pg_test]
+    fn invalid_numeric_config_preserves_tiles_and_can_be_replaced() {
+        Spi::run(
+            r#"CREATE EXTENSION IF NOT EXISTS postgis;
+            CREATE TABLE numeric_src AS SELECT 1 AS id, ST_SetSRID(ST_Point(10,10),4326) AS geom;
+            SELECT ST_BuildPyramid('numeric_src','geom','id','{"maxZoom":1}')"#,
+        )
+        .unwrap();
+        let before = tile_bytes("SELECT ST_Tile('numeric_src',0,0,0)");
+        for (field, value, message) in [
+            ("dropRate", -0.5, "dropRate must be between 0 and 1"),
+            ("dropRate", 1.1, "dropRate must be between 0 and 1"),
+            (
+                "simplifyPixels",
+                -1.0,
+                "simplifyPixels must be finite and >= 0",
+            ),
+            (
+                "minFeatureSizePixels",
+                -1.0,
+                "minFeatureSizePixels must be finite and >= 0",
+            ),
+            (
+                "tileSizeBudgetBytes",
+                -1.0,
+                "tileSizeBudgetBytes must be >= 0",
+            ),
+            ("buildTimeoutMs", -1.0, "buildTimeoutMs must be >= 0"),
+        ] {
+            Spi::run(&format!(r#"DO $$ BEGIN
+                PERFORM ST_BuildPyramid('numeric_src','geom','id','{{"maxZoom":1,"{field}":{value}}}');
+                RAISE EXCEPTION 'invalid configuration accepted';
+                EXCEPTION WHEN OTHERS THEN IF SQLERRM <> '{message}' THEN RAISE; END IF; END $$"#)).unwrap();
+        }
+        assert_eq!(tile_bytes("SELECT ST_Tile('numeric_src',0,0,0)"), before);
+        Spi::run(
+            r#"UPDATE geometry_pyramid_catalog SET config = config || '{"dropRate":-0.5}'
+            WHERE pyramid_name='numeric_src';
+            SELECT ST_BuildPyramid('numeric_src','geom','id','{"maxZoom":1,"dropRate":1}')"#,
+        )
+        .unwrap();
+        assert_eq!(tile_bytes("SELECT ST_Tile('numeric_src',0,0,0)"), before);
+        assert_eq!(Spi::get_one::<bool>("SELECT (config->>'dropRate')::float8=1 FROM geometry_pyramid_catalog WHERE pyramid_name='numeric_src'").unwrap(), Some(true));
     }
 
     /// Tippecanoe-style point dropping must reduce feature counts at low
@@ -2474,7 +2585,7 @@ mod tests {
                PERFORM ST_BuildPyramid('_gp_ts0','geom','gid','{\"tileSize\":0}'); \
                RAISE EXCEPTION 'should have rejected tileSize=0'; \
              EXCEPTION WHEN others THEN \
-               IF SQLERRM LIKE '%should have rejected%' THEN RAISE; END IF; \
+               IF SQLERRM <> 'tileSize must be > 0' THEN RAISE; END IF; \
              END $$",
         )
         .unwrap();
@@ -2495,7 +2606,7 @@ mod tests {
                PERFORM ST_BuildPyramid('_gp_tsr','geom','gid','{\"tileSize\":40000}'); \
                RAISE EXCEPTION 'should have rejected oversized tileSize'; \
              EXCEPTION WHEN others THEN \
-               IF SQLERRM LIKE '%should have rejected%' THEN RAISE; END IF; \
+               IF SQLERRM <> 'tileSize (40000) exceeds the supported limit of 16384' THEN RAISE; END IF; \
              END $$",
         )
         .unwrap();
@@ -2505,7 +2616,7 @@ mod tests {
                PERFORM ST_BuildPyramid('_gp_tsr','geom','gid','{\"tileSize\":256,\"tileExtend\":256}'); \
                RAISE EXCEPTION 'should have rejected tileExtend>=tileSize'; \
              EXCEPTION WHEN others THEN \
-               IF SQLERRM LIKE '%should have rejected%' THEN RAISE; END IF; \
+               IF SQLERRM <> 'tileExtend (256) must be < tileSize (256)' THEN RAISE; END IF; \
              END $$",
         )
         .unwrap();
@@ -3417,7 +3528,7 @@ mod tests {
             Spi::get_one::<i64>("SELECT count(*) FROM _gp_worker_timeout").unwrap(),
             Some(0)
         );
-        let prefix = format!("gp_{}_", unsafe { pg_sys::MyProcPid });
+        let prefix = format!("gp_{}_", std::process::id());
         assert!(
             !std::fs::read_dir(crate::worker::job_dir())
                 .unwrap()
@@ -3432,21 +3543,51 @@ mod tests {
     }
 
     #[pg_test]
+    fn worker_rejects_stale_status_cleanup_errors() {
+        use crate::worker::{job_dir, job_filename, next_job_idx, Job, WorkerJob, WorkerMode};
+        let filename = job_filename(std::process::id(), next_job_idx());
+        let path = job_dir().join(&filename);
+        let marker = path.with_extension("done");
+        std::fs::create_dir_all(&marker).unwrap();
+        let job = Job::new(WorkerMode::ExecSql {
+            sql: "SELECT 1".into(),
+        })
+        .unwrap();
+        let result = WorkerJob::start(&filename, &job);
+        std::fs::remove_dir(&marker).unwrap();
+        assert!(result
+            .err()
+            .expect("stale marker must abort startup")
+            .to_string()
+            .contains(&marker.display().to_string()));
+        assert!(!path.try_exists().unwrap());
+        std::fs::write(path.with_extension("err"), "previous worker failed").unwrap();
+        let mut worker = WorkerJob::start(&filename, &job)
+            .unwrap()
+            .expect("worker slot");
+        crate::worker::wait_for(std::slice::from_mut(&mut worker), 60_000).unwrap();
+        for extension in ["json", "done", "err", "status"] {
+            assert!(!path.with_extension(extension).try_exists().unwrap());
+        }
+    }
+
+    #[pg_test]
     fn worker_guard_stops_process_on_coordinator_error() {
         use crate::worker::{Job, WorkerJob, WorkerMode};
         let job = Job::new(WorkerMode::ExecSql {
             sql: "SELECT pg_sleep(10)".into(),
         })
         .unwrap();
-        let filename = crate::worker::job_filename(
-            unsafe { pg_sys::MyProcPid } as u32,
-            crate::worker::next_job_idx(),
-        );
+        let filename =
+            crate::worker::job_filename(std::process::id(), crate::worker::next_job_idx());
         let start = std::time::Instant::now();
         // A Rust panic follows the same Drop path as PostgreSQL errors converted
         // by pgrx. It avoids poisoning the coordinator transaction in this test.
-        let result = std::panic::catch_unwind(|| {
-            let _worker = WorkerJob::start(&filename, &job).unwrap();
+        let worker = WorkerJob::start(&filename, &job)
+            .unwrap()
+            .expect("worker slot");
+        let result = std::panic::catch_unwind(move || {
+            let _worker = worker;
             panic!("coordinator failed after spawning a worker");
         });
         assert!(result.is_err());
@@ -3576,7 +3717,7 @@ mod tests {
         )
         .unwrap();
         let next = crate::worker::next_job_idx() + 1;
-        let pid = unsafe { pgrx::pg_sys::MyProcPid };
+        let pid = std::process::id();
         Spi::run(&format!(
             "CREATE TABLE public._gp_prep_{pid}_{next}(unrelated int)"
         ))

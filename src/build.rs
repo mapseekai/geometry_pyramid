@@ -6,15 +6,32 @@
 //! them in the right order.
 
 use crate::config::PyramidConfig;
+use crate::prepared::PreparedBuildSource;
 use crate::source::PyramidSource;
 use crate::storage::{self, DbError, Relation};
 use crate::tile_rect::TileRect;
 use pgrx::prelude::*;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::time::Instant;
 
-type Bbox = (f64, f64, f64, f64);
+#[derive(Clone, Copy, serde::Deserialize)]
+pub(crate) struct Bbox {
+    xmin: f64,
+    ymin: f64,
+    xmax: f64,
+    ymax: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BuildPath<'a> {
+    Source,
+    Prepared(&'a PreparedBuildSource),
+    Points(&'a PreparedBuildSource),
+    FeatureDriven(&'a PreparedBuildSource),
+}
 
 /// Per-zoom build outcome, consumed by the stats layer.
 #[derive(Clone, Copy, Debug)]
@@ -51,7 +68,7 @@ pub(crate) fn zoom_stats(
 /// Independent backends cannot read a caller's own writes, fixed snapshot, or
 /// session identity. Capture this before registering a new output relation.
 pub(crate) fn autonomous_context() -> bool {
-    // Capture before any SPI call: even Spi::get_one assigns an XID in pgrx.
+    // SAFETY: called in the active backend transaction before SPI assigns an XID.
     unsafe {
         !pg_sys::IsTransactionBlock()
             && pg_sys::GetTopTransactionIdIfAny() == pg_sys::InvalidTransactionId
@@ -159,7 +176,7 @@ pub fn build(
     if cfg.effective_parallel() > 1 && cfg.tile_size_budget_bytes > 0 {
         return Err("tileSizeBudgetBytes (budget retry) is not supported with parallel > 1".into());
     }
-    let mut execution_cfg = cfg.clone();
+    let mut execution_cfg = Cow::Borrowed(cfg);
     let mut bounds = None;
     if cfg.effective_parallel() > 1 {
         // Take the source lock before computing the authoritative parallel extent.
@@ -180,6 +197,7 @@ pub fn build(
             && !local_rules
             && !uses_work_name
             && plain_worker_source(source, output, src)?
+            // SAFETY: this transaction already holds an access-share lock on the resolved source OID.
             && unsafe {
                 pg_sys::ConditionalLockRelationOid(source.oid.into(), pg_sys::ShareLock as i32)
             };
@@ -201,10 +219,11 @@ pub fn build(
             )?;
         if !worthwhile || recovered {
             if locked {
+                // SAFETY: this backend acquired the matching SHARE lock above.
                 unsafe { pg_sys::UnlockRelationOid(source.oid.into(), pg_sys::ShareLock as i32) };
             }
             bounds = None;
-            execution_cfg.parallel = 1;
+            execution_cfg.to_mut().parallel = 1;
             notice!("geometry_pyramid: using caller-local build");
         }
     }
@@ -259,9 +278,15 @@ pub(crate) fn rebuild_local(src: PyramidSource, output: &Relation) -> Result<i64
     )
 }
 
-pub(crate) fn build_rect(cfg: &PyramidConfig, z: u8, (xmin, ymin, xmax, ymax): Bbox) -> TileRect {
+pub(crate) fn build_rect(cfg: &PyramidConfig, z: u8, bbox: Bbox) -> TileRect {
     let pad = f64::from(cfg.tile_extend) * cfg.pixel_size_m(z);
-    TileRect::intersecting_bbox_m(z, xmin - pad, ymin - pad, xmax + pad, ymax + pad)
+    TileRect::intersecting_bbox_m(
+        z,
+        bbox.xmin - pad,
+        bbox.ymin - pad,
+        bbox.xmax + pad,
+        bbox.ymax + pad,
+    )
 }
 
 /// The build loop, writing into an arbitrary target table.
@@ -323,14 +348,13 @@ fn build_into(
         Some(p) => bbox_from_query(
             &format!(r#"SELECT ST_Extent(geom_tile) AS g FROM {}"#, p.table),
             &[],
-        )?
-        .map(|[xmin, ymin, xmax, ymax]| (xmin, ymin, xmax, ymax)),
+        )?,
         None => match source_bounds {
             Some(bounds) => Some(bounds),
             None => source_bbox(src.source_table, src.geom_column, src.cfg.tile_srs)?,
         },
     };
-    let Some((xmin_m, ymin_m, xmax_m, ymax_m)) = bbox else {
+    let Some(bbox) = bbox else {
         if let Some(p) = &prepared {
             crate::prepared::drop_prepared(&p.table, parallel)?;
         }
@@ -353,15 +377,13 @@ fn build_into(
     // gate consults it on every iteration. Feature-major (points) wins outright
     // when it applies, so the two are mutually exclusive.
     let (feature_driven_allowed, feature_driven_rows) = match prepared.as_ref() {
-        Some(prepared) if !feature_major_points => {
-            should_use_feature_driven(src, prepared, (xmin_m, ymin_m, xmax_m, ymax_m))?
-        }
+        Some(prepared) if !feature_major_points => should_use_feature_driven(src, prepared, bbox)?,
         _ => (false, 0),
     };
 
     let mut total: i64 = 0;
     for z in src.cfg.min_zoom..=src.cfg.max_zoom {
-        let rect = build_rect(src.cfg, z, (xmin_m, ymin_m, xmax_m, ymax_m));
+        let rect = build_rect(src.cfg, z, bbox);
         let point_grid = src.cfg.point_grid_at(z).is_some();
         // Grid thinning works on clipped rows from the tile-major pipeline.
         if point_grid && rect.cell_count() > 1 {
@@ -388,14 +410,15 @@ fn build_into(
         } else {
             false
         };
-        let result = build_zoom_level_with_budget(
-            src,
-            storage_table,
-            &rect,
-            prepared.as_ref(),
-            !point_grid && feature_major_points && rect.cell_count() > 1,
-            feature_driven,
-        )?;
+        let path = match prepared.as_ref() {
+            Some(p) if !point_grid && feature_major_points && rect.cell_count() > 1 => {
+                BuildPath::Points(p)
+            }
+            Some(p) if feature_driven => BuildPath::FeatureDriven(p),
+            Some(p) => BuildPath::Prepared(p),
+            None => BuildPath::Source,
+        };
+        let result = build_zoom_level_with_budget(src, storage_table, &rect, path)?;
         crate::stats::upsert_zoom_stats(src.name, &result)?;
         total += result.tiles;
     }
@@ -619,7 +642,7 @@ pub(crate) fn feature_driven_prep_stats(
 fn should_use_feature_driven(
     src: PyramidSource,
     prepared: &crate::prepared::PreparedBuildSource,
-    bbox_m: (f64, f64, f64, f64),
+    bbox: Bbox,
 ) -> Result<(bool, i64), Box<dyn Error + Send + Sync>> {
     if !src.cfg.feature_driven_enum {
         return Ok((false, 0));
@@ -633,8 +656,7 @@ fn should_use_feature_driven(
         return Ok((false, 0));
     }
 
-    let (xmin_m, ymin_m, xmax_m, ymax_m) = bbox_m;
-    let rect = build_rect(src.cfg, src.cfg.max_zoom, (xmin_m, ymin_m, xmax_m, ymax_m));
+    let rect = build_rect(src.cfg, src.cfg.max_zoom, bbox);
     let (rows, pairs_at_maxzoom) = feature_driven_prep_stats(prepared, &rect, src.cfg)?;
     let r_maxzoom = rect.cell_count();
 
@@ -707,9 +729,7 @@ fn build_zoom_level_with_budget(
     src: PyramidSource,
     storage_table: &str,
     rect: &TileRect,
-    prepared: Option<&crate::prepared::PreparedBuildSource>,
-    feature_major_points: bool,
-    feature_driven: bool,
+    path: BuildPath,
 ) -> Result<ZoomBuildResult, Box<dyn Error + Send + Sync>> {
     let cfg = src.cfg;
     let started = Instant::now();
@@ -728,15 +748,7 @@ fn build_zoom_level_with_budget(
             )?;
         }
 
-        run_zoom_strips(
-            src,
-            storage_table,
-            rect,
-            &knobs,
-            prepared,
-            feature_major_points,
-            feature_driven,
-        )?;
+        run_zoom_strips(src, storage_table, rect, &knobs, path)?;
 
         let (tiles, total_bytes, max_tile_bytes) = zoom_stats(storage_table, z)?;
         notice!(
@@ -817,19 +829,15 @@ impl ZoomKnobs {
     }
 }
 
-/// Run `inner_sql` — whose single output column must be a geometry/box aliased
-/// `g` — and return its extent as `[xmin, ymin, xmax, ymax]`, or `None` when
-/// `g` is NULL. Centralizes two things every extent query in the crate needs:
-/// the `CASE WHEN g IS NOT NULL` guard (so the outer SELECT always returns one
-/// row — pgrx errors on a 0-row `get_one` result in a nested SPI context) and
-/// the `json_build_array(...)::text` packing the scalar SPI accessor relies on.
+/// Read the bounds of a geometry or box aliased as `g`. A NULL extent returns
+/// one NULL row so nested SPI lookups can distinguish an empty source.
 pub(crate) fn bbox_from_query(
     inner_sql: &str,
     args: &[pgrx::datum::DatumWithOid],
-) -> Result<Option<[f64; 4]>, Box<dyn Error + Send + Sync>> {
+) -> Result<Option<Bbox>, Box<dyn Error + Send + Sync>> {
     let sql = format!(
         "SELECT CASE WHEN g IS NOT NULL \
-                THEN json_build_array(ST_XMin(g), ST_YMin(g), ST_XMax(g), ST_YMax(g))::text \
+                THEN json_build_object('xmin', ST_XMin(g), 'ymin', ST_YMin(g), 'xmax', ST_XMax(g), 'ymax', ST_YMax(g))::text \
                 ELSE NULL END \
          FROM ({inner_sql}) s"
     );
@@ -848,7 +856,7 @@ fn source_bbox(
         r#"SELECT ST_Extent(ST_Transform("{geom_column}", $1)) AS g
            FROM {table} WHERE "{geom_column}" IS NOT NULL"#
     );
-    Ok(bbox_from_query(&inner, &[tile_srs.into()])?.map(|a| (a[0], a[1], a[2], a[3])))
+    bbox_from_query(&inner, &[tile_srs.into()])
 }
 
 /// Run the chosen build path (baseline, prepared tile-major, feature-major
@@ -860,23 +868,23 @@ pub(crate) fn build_zoom_level_dispatch(
     storage_table: &str,
     rect: &TileRect,
     knobs: &ZoomKnobs,
-    prepared: Option<&crate::prepared::PreparedBuildSource>,
-    feature_major_points: bool,
-    feature_driven: bool,
+    path: BuildPath,
 ) -> Result<i64, spi::Error> {
-    match prepared {
-        Some(prepared) if feature_major_points => build_zoom_level_prepared_points_feature_major(
+    match path {
+        BuildPath::Points(prepared) => build_zoom_level_prepared_points_feature_major(
             src,
             storage_table,
             rect,
             knobs,
             prepared,
         ),
-        Some(prepared) if feature_driven => {
+        BuildPath::FeatureDriven(prepared) => {
             build_zoom_level_prepared_feature_driven(src, storage_table, rect, knobs, prepared)
         }
-        Some(prepared) => build_zoom_level_prepared(src, storage_table, rect, knobs, prepared),
-        None => build_zoom_level(src, storage_table, rect, knobs),
+        BuildPath::Prepared(prepared) => {
+            build_zoom_level_prepared(src, storage_table, rect, knobs, prepared)
+        }
+        BuildPath::Source => build_zoom_level(src, storage_table, rect, knobs),
     }
 }
 
@@ -910,39 +918,33 @@ fn run_zoom_strips(
     storage_table: &str,
     rect: &TileRect,
     knobs: &ZoomKnobs,
-    prepared: Option<&crate::prepared::PreparedBuildSource>,
-    feature_major_points: bool,
-    feature_driven: bool,
+    path: BuildPath,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let workers = src.cfg.effective_parallel() - 1;
-    if workers == 0 || rect.cell_count() <= PARALLEL_MIN_CELLS {
-        build_zoom_level_dispatch(
-            src,
-            storage_table,
-            rect,
-            knobs,
-            prepared,
-            feature_major_points,
-            feature_driven,
-        )?;
+    let worker_source = match path {
+        BuildPath::Source => Some((None, false)),
+        BuildPath::Prepared(p) => Some((Some(&p.table), false)),
+        BuildPath::FeatureDriven(p) => Some((Some(&p.table), true)),
+        BuildPath::Points(_) => None,
+    };
+    let Some((prepared_table, feature_driven)) =
+        worker_source.filter(|_| workers > 0 && rect.cell_count() > PARALLEL_MIN_CELLS)
+    else {
+        build_zoom_level_dispatch(src, storage_table, rect, knobs, path)?;
         return Ok(());
-    }
+    };
 
     let slots = workers as usize + 1;
     // Baseline tile-major keeps its proven x-strip partition (it re-scans the
     // source per tile via LATERAL, so 2-D blocking buys it little). The prepared
     // and feature-driven fast paths scan the prepared table, so they use Morton
     // blocks: a cluster confined to a sub-region then balances across workers.
-    let blocks = if prepared.is_some() {
+    let blocks = if prepared_table.is_some() {
         rect.split_morton(morton_grid(slots))
     } else {
         rect.split_x(4 * slots as u32)
     };
     let slots = slots.min(blocks.len());
-    // Workers read the committed prepared table by name; the index-free
-    // feature-major-points path never reaches here (it stays parallel=1).
-    let prepared_table = prepared.map(|p| p.table.clone());
-
     let mut jobs = Vec::new();
     let mut inline_strips: Vec<TileRect> = Vec::new();
 
@@ -957,10 +959,8 @@ fn run_zoom_strips(
         // Use a process-unique index, not `slot`: slot numbers repeat every
         // zoom round, so a worker slow to start could otherwise read a job
         // file already overwritten by a later round.
-        let filename = crate::worker::job_filename(
-            unsafe { pg_sys::MyProcPid } as u32,
-            crate::worker::next_job_idx(),
-        );
+        let filename =
+            crate::worker::job_filename(std::process::id(), crate::worker::next_job_idx());
         let job = crate::worker::Job::new(crate::worker::WorkerMode::BuildStrips {
             pyramid_name: src.name.to_string(),
             storage_table: storage_table.to_string(),
@@ -970,55 +970,23 @@ fn run_zoom_strips(
             config: Box::new(src.cfg.clone()),
             knobs: *knobs,
             strips: chunk.clone(),
-            prepared_table: prepared_table.clone(),
+            prepared_table: prepared_table.cloned(),
             feature_driven,
         })?;
-        match crate::worker::WorkerJob::start(&filename, &job) {
-            Ok(worker) => jobs.push(worker),
-            Err(e) => {
-                notice!(
-                    "geometry_pyramid: worker slot {} unavailable ({}); running inline",
-                    slot,
-                    e
-                );
-                inline_strips.extend(chunk);
-            }
+        if let Some(worker) = crate::worker::WorkerJob::start(&filename, &job)? {
+            jobs.push(worker);
+        } else {
+            notice!("geometry_pyramid: worker slot {slot} unavailable; running inline");
+            inline_strips.extend(chunk);
         }
     }
 
     // Coordinator builds its own share while workers run.
     for strip in &inline_strips {
-        build_zoom_level_dispatch(
-            src,
-            storage_table,
-            strip,
-            knobs,
-            prepared,
-            feature_major_points,
-            feature_driven,
-        )?;
+        build_zoom_level_dispatch(src, storage_table, strip, knobs, path)?;
     }
 
-    crate::worker::wait_for(&jobs, src.cfg.build_timeout_ms)
-}
-
-/// Attribute projection fragments for the feature pipeline: (inner, outer).
-/// Both are comma-prefixed (`, src."col" AS "col"` / `, prep."col"`) and may be
-/// empty; they are spliced after a fixed column list. Column names are
-/// revalidated defensively because they ride into dynamic SQL — a name failing
-/// the validation is skipped with a notice rather than silently dropped.
-#[cfg(test)]
-pub(crate) fn attribute_projections_for(
-    cfg: &PyramidConfig,
-    inner_alias: &str,
-    outer_alias: &str,
-) -> (String, String) {
-    let mut inner = String::new();
-    let mut outer = String::new();
-    for col in &cfg.attributes {
-        append_attribute_projection(&mut inner, &mut outer, inner_alias, outer_alias, col);
-    }
-    (inner, outer)
+    crate::worker::wait_for(&mut jobs, src.cfg.build_timeout_ms)
 }
 
 pub(crate) fn effective_attributes_for_zoom(cfg: &PyramidConfig, z: u8) -> &[String] {
@@ -1045,59 +1013,73 @@ fn is_projectable_attribute(col: &str) -> bool {
     valid
 }
 
-fn append_attribute_projection(
-    inner: &mut String,
-    outer: &mut String,
-    inner_alias: &str,
-    outer_alias: &str,
-    col: &str,
-) {
-    if !is_projectable_attribute(col) {
-        return;
-    }
-    write!(inner, r#", {inner_alias}."{col}" AS "{col}""#).expect("write to String");
-    write!(outer, r#", {outer_alias}."{col}""#).expect("write to String");
-}
+/// Short numeric aliases keep user fields distinct from every pipeline column, even
+/// when the user's identifier already occupies all 63 bytes.
+struct Attributes<'a>(Vec<(usize, &'a str)>);
 
-pub(crate) fn attribute_projections_for_zoom(
-    cfg: &PyramidConfig,
-    z: u8,
-    inner_alias: &str,
-    outer_alias: &str,
-) -> (String, String) {
-    let mut inner = String::new();
-    let mut outer = String::new();
-    for col in effective_attributes_for_zoom(cfg, z) {
-        append_attribute_projection(&mut inner, &mut outer, inner_alias, outer_alias, col);
+impl<'a> Attributes<'a> {
+    fn all(cfg: &'a PyramidConfig) -> Self {
+        let fields = cfg.attributes.iter().chain(
+            cfg.build_rules
+                .iter()
+                .filter_map(|r| r.attr_fields.as_ref())
+                .flatten(),
+        );
+        let mut seen = HashSet::new();
+        let mut columns = Vec::new();
+        for field in fields {
+            if seen.insert(field) && is_projectable_attribute(field) {
+                columns.push((columns.len(), field.as_str()));
+            }
+        }
+        Self(columns)
     }
-    (inner, outer)
+
+    fn for_zoom(cfg: &'a PyramidConfig, z: u8) -> Self {
+        let all = Self::all(cfg);
+        if cfg
+            .build_rules
+            .iter()
+            .all(|rule| rule.attr_fields.is_none())
+        {
+            return all;
+        }
+        let mut by_name: HashMap<_, _> = all.0.into_iter().map(|(i, col)| (col, i)).collect();
+        Self(
+            effective_attributes_for_zoom(cfg, z)
+                .iter()
+                .filter_map(|name| by_name.remove_entry(name.as_str()).map(|(col, i)| (i, col)))
+                .collect(),
+        )
+    }
+
+    fn source(&self, alias: &str) -> String {
+        let mut sql = String::new();
+        for (i, name) in &self.0 {
+            write!(sql, r#", {alias}."{name}" AS "attr {i}""#).expect("write to String");
+        }
+        sql
+    }
+
+    fn internal(&self, alias: &str) -> String {
+        let mut sql = String::new();
+        for (i, _) in &self.0 {
+            write!(sql, r#", {alias}."attr {i}""#).expect("write to String");
+        }
+        sql
+    }
+
+    fn output(&self, alias: &str) -> String {
+        let mut sql = String::new();
+        for (i, name) in &self.0 {
+            write!(sql, r#", {alias}."attr {i}" AS "{name}""#).expect("write to String");
+        }
+        sql
+    }
 }
 
 pub(crate) fn prepared_attribute_projections(cfg: &PyramidConfig, src_alias: &str) -> String {
-    let mut cols: Vec<&str> = Vec::new();
-    for col in &cfg.attributes {
-        if !cols.contains(&col.as_str()) {
-            cols.push(col);
-        }
-    }
-    for rule in &cfg.build_rules {
-        if let Some(attrs) = &rule.attr_fields {
-            for col in attrs {
-                if !cols.contains(&col.as_str()) {
-                    cols.push(col);
-                }
-            }
-        }
-    }
-
-    let mut s = String::new();
-    for col in cols {
-        if !is_projectable_attribute(col) {
-            continue;
-        }
-        write!(&mut s, r#", {src_alias}."{col}" AS "{col}""#).expect("write to String");
-    }
-    s
+    Attributes::all(cfg).source(src_alias)
 }
 
 pub(crate) fn sample_key_projections_for(cfg: &PyramidConfig, src_alias: &str) -> String {
@@ -1310,7 +1292,8 @@ pub(crate) fn tile_pipeline_from_sql(
     let table = src.source_table;
     let geom_column = src.geom_column;
     let fid_column = src.fid_column;
-    let (attrs_inner, attrs_outer) = attribute_projections_for_zoom(cfg, z, "src", "prep");
+    let attrs = Attributes::for_zoom(cfg, z);
+    let attrs_inner = attrs.source("src");
     let rule_where = rules_clause_for_zoom(
         cfg,
         z,
@@ -1355,7 +1338,7 @@ pub(crate) fn tile_pipeline_from_sql(
         &tiles,
         &projected,
         "GeometryType(prep.gtile)",
-        &attrs_outer,
+        &attrs,
         grid_points_only,
     )
 }
@@ -1370,7 +1353,8 @@ fn tile_pipeline_from_prepared_sql(
     min_candidates: u32,
     grid_points_only: bool,
 ) -> String {
-    let (attrs_inner, attrs_outer) = attribute_projections_for_zoom(cfg, z, "prep_src", "prep");
+    let attrs = Attributes::for_zoom(cfg, z);
+    let attrs_inner = attrs.internal("prep_src");
     let rule_where = rules_clause_for_zoom(cfg, z, RuleTarget::Prepared);
     let keep = cfg
         .point_grid_at(z)
@@ -1402,7 +1386,7 @@ fn tile_pipeline_from_prepared_sql(
         &tiles,
         &projected,
         "prep.geom_type",
-        &attrs_outer,
+        &attrs,
         grid_points_only,
     )
 }
@@ -1413,7 +1397,7 @@ fn tile_major_pipeline(
     tiles: &str,
     projected: &str,
     geom_type: &str,
-    attrs_outer: &str,
+    attrs: &Attributes,
     grid_points_only: bool,
 ) -> String {
     let grid = cfg.point_grid_at(z).map(|(_, grid)| grid);
@@ -1435,6 +1419,7 @@ fn tile_major_pipeline(
         .unwrap_or_default();
     // Keep the projected and clipped geometry in tuple slots so size tests,
     // membership checks and MVT aggregation cannot re-evaluate them.
+    let attrs_outer = attrs.internal("prep");
     let clipped = format!(
         r#"SELECT ST_AsMVTGeom(prep.gtile, ST_TileEnvelope($1, t.x, t.y), $3, $9, true) AS geom,
                  prep.fid {attrs_outer} {metadata}
@@ -1453,7 +1438,7 @@ fn tile_major_pipeline(
               OFFSET 0"#
     );
     let rows = if let Some(grid) = grid {
-        let (_, attrs) = attribute_projections_for_zoom(cfg, z, "c", "c");
+        let attrs = attrs.internal("c");
         let pixels = grid.cell_pixels;
         let clipped_points = if grid_points_only {
             format!("({clipped}) c WHERE c.geom IS NOT NULL")
@@ -1486,7 +1471,12 @@ fn tile_major_pipeline(
     } else {
         clipped
     };
-    format!("FROM {tiles} CROSS JOIN LATERAL ({rows}) features WHERE features.geom IS NOT NULL")
+    let output = attrs.output("f");
+    format!(
+        r#"FROM {tiles} CROSS JOIN LATERAL ({rows}) f
+        CROSS JOIN LATERAL (SELECT f.geom AS "tile geom", f.fid AS "tile id"{output}) features
+        WHERE f.geom IS NOT NULL"#
+    )
 }
 
 pub(crate) fn point_feature_major_pipeline_sql(
@@ -1545,10 +1535,10 @@ pub(crate) fn point_feature_major_pipeline_sql(
            grouped AS (
              SELECT f.x AS x, f.y AS y,
                     count(*) AS feature_count,
-                    ST_AsMVT(mvt_features.*, $2, $3, 'geom', 'fid') AS mvt
+                    ST_AsMVT(mvt_features.*, $2, $3, 'tile geom', 'tile id') AS mvt
              FROM features f
              CROSS JOIN LATERAL (
-                SELECT f.geom, f.fid
+                SELECT f.geom AS "tile geom", f.fid AS "tile id"
                 {attrs_mvt}
              ) mvt_features
              WHERE f.geom IS NOT NULL
@@ -1572,10 +1562,10 @@ pub(crate) fn point_feature_major_pipeline_sql(
 /// the CTE chain: `prep_src -> prepped -> kept -> features(f)`.
 pub(crate) fn feature_driven_pipeline_sql(
     prepared_table: &str,
-    attrs_inner: &str,        // , prep_src."col" AS "col"
-    attrs_from_prepped: &str, // , prepped."col"
-    attrs_from_kept: &str,    // , kept."col"
-    attrs_mvt: &str,          // , f."col"
+    attrs_inner: &str,
+    attrs_from_prepped: &str,
+    attrs_from_kept: &str,
+    attrs_mvt: &str,
     rule_where: &str,
 ) -> String {
     format!(
@@ -1662,10 +1652,10 @@ pub(crate) fn feature_driven_pipeline_sql(
            grouped AS (
              SELECT f.x AS x, f.y AS y,
                     count(*) AS feature_count,
-                    ST_AsMVT(mvt_features.*, $2, $3, 'geom', 'fid') AS mvt
+                    ST_AsMVT(mvt_features.*, $2, $3, 'tile geom', 'tile id') AS mvt
              FROM features f
              CROSS JOIN LATERAL (
-                SELECT f.geom, f.fid
+                SELECT f.geom AS "tile geom", f.fid AS "tile id"
                 {attrs_mvt}
              ) mvt_features
              WHERE f.geom IS NOT NULL
@@ -1744,14 +1734,13 @@ fn build_zoom_level_prepared_points_feature_major(
 ) -> Result<i64, spi::Error> {
     let cfg = src.cfg;
     let z = rect.z;
-    let (attrs_inner, attrs_outer) = attribute_projections_for_zoom(cfg, z, "prep_src", "raw");
-    let (_, attrs_mvt) = attribute_projections_for_zoom(cfg, z, "prep_src", "f");
+    let attrs = Attributes::for_zoom(cfg, z);
     let rule_where = rules_clause_for_zoom(cfg, z, RuleTarget::Prepared);
     let pipeline = point_feature_major_pipeline_sql(
         &prepared.table,
-        &attrs_inner,
-        &attrs_outer,
-        &attrs_mvt,
+        &attrs.internal("prep_src"),
+        &attrs.internal("raw"),
+        &attrs.output("f"),
         &rule_where,
     );
     insert_groups(src, storage_table, rect, knobs, pipeline)
@@ -1766,17 +1755,14 @@ fn build_zoom_level_prepared_feature_driven(
 ) -> Result<i64, spi::Error> {
     let cfg = src.cfg;
     let z = rect.z;
-    let (attrs_inner, attrs_from_prepped) =
-        attribute_projections_for_zoom(cfg, z, "prep_src", "prepped");
-    let (_, attrs_from_kept) = attribute_projections_for_zoom(cfg, z, "x", "kept");
-    let (_, attrs_mvt) = attribute_projections_for_zoom(cfg, z, "x", "f");
+    let attrs = Attributes::for_zoom(cfg, z);
     let rule_where = rules_clause_for_zoom(cfg, z, RuleTarget::Prepared);
     let pipeline = feature_driven_pipeline_sql(
         &prepared.table,
-        &attrs_inner,
-        &attrs_from_prepped,
-        &attrs_from_kept,
-        &attrs_mvt,
+        &attrs.internal("prep_src"),
+        &attrs.internal("prepped"),
+        &attrs.internal("kept"),
+        &attrs.output("f"),
         &rule_where,
     );
     insert_groups(src, storage_table, rect, knobs, pipeline)
@@ -1808,7 +1794,7 @@ pub(crate) fn tile_args<'a>(
 fn tile_groups(pipeline: &str) -> String {
     format!(
         "WITH grouped AS (SELECT t.x,t.y,count(*) AS feature_count,
-             ST_AsMVT(features.*, $2, $3, 'geom', 'fid') AS mvt {pipeline} GROUP BY t.x,t.y)"
+             ST_AsMVT(features.*, $2, $3, 'tile geom', 'tile id') AS mvt {pipeline} GROUP BY t.x,t.y)"
     )
 }
 
@@ -1893,10 +1879,11 @@ mod tests {
             ..Default::default()
         };
 
-        let (inner, outer) = attribute_projections_for(&cfg, "prep_src", "prep");
+        let attrs = Attributes::for_zoom(&cfg, 0);
 
-        assert_eq!(inner, r#", prep_src."kind" AS "kind""#);
-        assert_eq!(outer, r#", prep."kind""#);
+        assert_eq!(attrs.source("src"), r#", src."kind" AS "attr 0""#);
+        assert_eq!(attrs.internal("prep"), r#", prep."attr 0""#);
+        assert_eq!(attrs.output("f"), r#", f."attr 0" AS "kind""#);
     }
 
     #[test]
@@ -2133,10 +2120,9 @@ mod tests {
                 "buildRules":[{"minZoom":0,"maxZoom":4,"attrFields":["kind"]}]}"#,
         )
         .unwrap();
-        let (inner, outer) = attribute_projections_for_zoom(&cfg, 2, "src", "prep");
-        assert!(inner.contains(r#"src."kind" AS "kind""#));
-        assert!(outer.contains(r#"prep."kind""#));
-        assert!(!inner.contains("detail"));
+        let attrs = Attributes::for_zoom(&cfg, 2);
+        assert_eq!(attrs.source("src"), r#", src."kind" AS "attr 1""#);
+        assert_eq!(attrs.output("f"), r#", f."attr 1" AS "kind""#);
     }
 
     #[test]
@@ -2147,7 +2133,10 @@ mod tests {
         )
         .unwrap();
         let inner = prepared_attribute_projections(&cfg, "src");
-        assert_eq!(inner, r#", src."detail" AS "detail", src."kind" AS "kind""#);
+        assert_eq!(
+            inner,
+            r#", src."detail" AS "attr 0", src."kind" AS "attr 1""#
+        );
     }
 
     #[test]
