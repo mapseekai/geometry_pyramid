@@ -91,6 +91,12 @@ jobs:
           ref: 3b789b57a2e0af4beb9346505fa1adc60365af37 # v0.1.2
           path: upgrade-previous
           persist-credentials: false
+      - name: Check out the v0.1.3 upgrade baseline
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: 753e7afde571989b4fd00cc5ec68b14585c04a7c # v0.1.3
+          path: upgrade-v013
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'

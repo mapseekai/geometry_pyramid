@@ -18,6 +18,7 @@ import socket
 import subprocess
 import tarfile
 import tempfile
+import time
 import uuid
 import zipfile
 
@@ -103,6 +104,69 @@ def install_legacy(staging, library_dir, extension_dir, suffix, baseline_version
         raise ValueError(f"The baseline package must contain the genuine {baseline_version} install SQL")
 
 
+def check_queued_ddl(psql, env):
+    """Queue DDL behind the coordinator before workers can read the source."""
+    def query(sql):
+        return subprocess.check_output([*psql, "-Atq", "-c", sql], env=env, text=True,
+                                       timeout=15).strip()
+
+    def wait_lock(app, table, mode, granted):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if query(f"""SELECT EXISTS (SELECT FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                 WHERE a.application_name='{app}' AND l.relation='{table}'::regclass
+                   AND l.mode='{mode}' AND l.granted={granted})""") == "t":
+                return
+            time.sleep(0.02)
+        raise RuntimeError(f"{app} did not reach {mode} on {table}, granted={granted}")
+
+    query("""CREATE TABLE lock_points AS SELECT x AS id, ST_Centroid(ST_TileEnvelope(4,x,x)) AS geom
+             FROM (VALUES (0),(15)) AS s(x);
+             INSERT INTO lock_points VALUES (50, ST_Buffer(ST_Centroid(ST_TileEnvelope(4,0,0)),1000,4096));
+             INSERT INTO lock_points SELECT 100+i,ST_Centroid(ST_TileEnvelope(4,i%16,i%16))
+               FROM generate_series(1,1000)i""")
+    published = """SELECT z,x,y,md5(mvt) FROM _gp_tiles_lock_test ORDER BY z,x,y;
+                   SELECT * FROM geometry_pyramid_stats WHERE pyramid_name='lock_test'"""
+    for prepared in (True, False):
+        config = json.dumps(dict(name="lock_test", sourceSRS=3857, minZoom=4, maxZoom=4,
+                                 parallel=4, preparedBuild=prepared))
+        build = f"SELECT ST_BuildPyramid('lock_points','geom','id','{config}')"
+        query(build)
+        before = query(published)
+        query("INSERT INTO lock_points VALUES (51,ST_Centroid(ST_TileEnvelope(4,3,4)))")
+        bounded = dict(env, PGOPTIONS="-c statement_timeout=15000")
+        with subprocess.Popen(psql, env=dict(bounded, PGAPPNAME="gp_gate"), stdin=subprocess.PIPE,
+                              text=True) as gate:
+            gate.stdin.write("BEGIN; LOCK TABLE geometry_pyramid_stats IN SHARE MODE;\n")
+            gate.stdin.flush()
+            wait_lock("gp_gate", "geometry_pyramid_stats", "ShareLock", True)
+            with subprocess.Popen([*psql, "-c", build], env=dict(bounded, PGAPPNAME="gp_build"),
+                                  stderr=subprocess.PIPE, text=True) as builder:
+                wait_lock("gp_build", "geometry_pyramid_stats", "RowExclusiveLock", False)
+                wait_lock("gp_build", "lock_points", "ShareLock", True)
+                with subprocess.Popen([*psql, "-c", "BEGIN; LOCK TABLE lock_points; COMMIT"],
+                                      env=dict(bounded, PGAPPNAME="gp_ddl")) as ddl:
+                    wait_lock("gp_ddl", "lock_points", "AccessExclusiveLock", False)
+                    released = time.monotonic()
+                    gate.communicate("COMMIT;\n", timeout=5)
+                    _, error = builder.communicate(timeout=10)
+                    elapsed = time.monotonic() - released
+                    if builder.returncode == 0 or "worker failed:" not in error or "lock_points" not in error:
+                        raise RuntimeError(f"Expected a worker lock error, got {error}")
+                    if ddl.wait(timeout=5) or gate.returncode:
+                        raise RuntimeError("DDL or gate connection failed")
+        if not before or query(published) != before:
+            raise RuntimeError("Lock conflict changed the published tiles or statistics")
+        query(build)
+        if query("SELECT to_regclass('_gp_shadow_lock_test') IS NULL AND "
+                 "to_regclass('_gp_prep_lock_test') IS NULL AND ST_Tile('lock_test',4,3,4) IS NOT NULL") != "t":
+            raise RuntimeError("Retry failed to publish or reclaim scratch tables")
+        query("DELETE FROM lock_points WHERE id=51")
+        print(f"Queued DDL, rollback and retry, preparedBuild={prepared}, "
+              f"lock failure in {elapsed:.3f}s: {error.strip()}", flush=True)
+    query("SELECT ST_DropPyramid('lock_test'); DROP TABLE lock_points")
+
+
 def smoke(args, baseline_staging, baseline_version):
     pg_config = args.pg_config.resolve()
     bindir = Path(pg_value(pg_config, "--bindir"))
@@ -164,6 +228,13 @@ def smoke(args, baseline_staging, baseline_version):
             else:
                 command(["bash", bundle / "install.sh", "--pg-config", pg_config], environment)
             command([*psql, "-d", "gp_upgrade", "-v", "seed=false", "-f", TESTS / "package_upgrade.sql"], environment)
+            archive = cluster / "upgrade.dump"
+            command([executable("pg_dump"), "-Fc", "-f", archive, "gp_upgrade"], environment)
+            command([executable("createdb"), "gp_restore"], environment)
+            # Deliberately shift OID allocation in the destination.
+            command([*psql, "-d", "gp_restore", "-c", "CREATE SCHEMA oid_offset"], environment)
+            command([executable("pg_restore"), "--exit-on-error", "-d", "gp_restore", archive], environment)
+            command([*psql, "-d", "gp_restore", "-f", TESTS / "package_restore.sql"], environment)
             command([*psql, "-c", "CREATE EXTENSION postgis; CREATE EXTENSION geometry_pyramid;"], environment)
             installed = subprocess.check_output(
                 [str(arg) for arg in [*psql, "-At", "-c", "SELECT geometry_pyramid_version()"]],
@@ -171,6 +242,7 @@ def smoke(args, baseline_staging, baseline_version):
             if installed != manifest["version"]:
                 raise ValueError(f"Loaded extension version {installed} differs from bundle {manifest['version']}")
             command([*psql, "-f", TESTS / "session_safety.sql"], environment)
+            check_queued_ddl(psql, environment)
         except BaseException:
             if log.exists():
                 print(log.read_text(encoding="utf-8", errors="replace")[-16000:])
@@ -186,11 +258,14 @@ def main():
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--legacy-staging", type=Path, required=True)
     parser.add_argument("--previous-staging", type=Path)
+    parser.add_argument("--v013-staging", type=Path)
     parser.add_argument("--pg-config", type=Path, required=True)
     args = parser.parse_args()
     smoke(args, args.legacy_staging, "0.1.0")
     if args.previous_staging:
         smoke(args, args.previous_staging, "0.1.2")
+    if args.v013_staging:
+        smoke(args, args.v013_staging, "0.1.3")
 
 
 if __name__ == "__main__":

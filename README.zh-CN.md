@@ -142,11 +142,11 @@ DROP TABLE gp_quickstart;
 
 发布工作流为 PostgreSQL **15–18** 提供 **20 个原生构建组合**：Ubuntu 24.04
 （x86_64 / ARM64）、macOS 15（Intel / Apple Silicon）和 Windows Server 2022
-（x86_64）。每个作业验证安装包、首次启用以及从 0.1.0、0.1.2 升级，再汇总发布产物。
+（x86_64）。每个作业验证安装包、首次启用以及从 0.1.0、0.1.2、0.1.3 升级后的跨库逻辑恢复。
 构建矩阵、手动筛选、包名和通过目标 `pg_config` 安装的步骤见
 [跨平台打包与安装](docs/packaging.md)。
 
-从 **0.1.3** 起不再支持 PostgreSQL 13、14，也不再为它们生成新包。[v0.1.2 原有资产](https://github.com/mapseekai/geometry_pyramid/releases/tag/v0.1.2)保持不变，仅作为历史版本保留，不代表当前支持。旧 PostgreSQL 服务器需先升级到 15–18，再安装 0.1.3。
+从 **0.1.3** 起不再支持 PostgreSQL 13、14，也不再为它们生成新包。[v0.1.2 原有资产](https://github.com/mapseekai/geometry_pyramid/releases/tag/v0.1.2)保持不变，仅作为历史版本保留，不代表当前支持。旧 PostgreSQL 服务器需先升级到 15–18，再安装 0.1.4。
 
 ### 系统与依赖前置要求
 
@@ -192,7 +192,7 @@ sudo cp -r ./dist/* /
 在数据库中验证安装版本：
 ```sql
 CREATE EXTENSION geometry_pyramid;
-SELECT geometry_pyramid_version(); -- 返回 0.1.3
+SELECT geometry_pyramid_version(); -- 返回 0.1.4
 ```
 
 ---
@@ -357,7 +357,7 @@ SELECT ST_UpdatePyramidByExtent(
 }
 ```
 
-1. **`parallel: 4 ~ 16`**：启用 PostgreSQL 后台 Worker 进行并发分层切片，充分利用多核 CPU。
+1. **`parallel: 4 ~ 16`** 请求并行切片。源表、会话和工作量满足条件时，PostgreSQL 后台进程参与构建。
 2. **`preparedBuild: true`**：构建开始前预先将源数据按 Web Mercator（3857）转换并投影物化，避免每一层每个瓦片重复进行昂贵的高斯/墨卡托坐标投影换算。
 3. **`splitSize: 50 ~ 200`**：稀疏延迟切片门槛。对于野外、沙漠等要素密度极低的边缘瓦片，不进行物理写入，由前端命中时走实时切片，大幅减少存储占用与 I/O 开销。
 4. **`featureDrivenEnum: true`**：直接由要素空间包围盒枚举命中的有效瓦片网格，而非遍历整网格空间做相交检测，对空间分布不均匀的数据集提速尤为显著。
@@ -388,22 +388,22 @@ SELECT ST_DropPyramid('osm_roads_pyr');
 
 ### 7. 数据库版本升级
 
-先停止正在执行的扩展任务，安装匹配的 0.1.3 安装包并重新建立数据库连接，再分别升级各业务库。Windows 下替换已加载的 DLL 前需停止 PostgreSQL 服务。
+升级前先验证备份包含两张元数据表。0.1.3 及更早版本请单独导出这两张表的数据，或使用物理备份。停止正在执行的扩展任务，安装匹配的 0.1.4 安装包并重新建立数据库连接，再分别升级各业务库。Windows 下替换已加载的 DLL 前需停止 PostgreSQL 服务。
 
-在 PostgreSQL 15–18 上，已有 **0.1.1 或 0.1.2** 数据库无需补写元数据或重建瓦片：
+在 PostgreSQL 15–18 上，**0.1.1 至 0.1.3** 可直接执行以下升级，保留已有关系绑定。
 
 ```sql
-ALTER EXTENSION geometry_pyramid UPDATE TO '0.1.3';
-SELECT geometry_pyramid_version(); -- 返回 0.1.3
+ALTER EXTENSION geometry_pyramid UPDATE TO '0.1.4';
+SELECT geometry_pyramid_version(); -- 返回 0.1.4
 ```
 
-从 **0.1.0** 升级至 0.1.3 时，会依次执行 0.1.1、0.1.2、0.1.3 的升级脚本。0.1.1 增强了元数据中对源表与存储表的物理关系对象绑定（`regclass`），避免跨 schema 或 `search_path` 污染风险。请在维护窗口内按事务执行：
+从 **0.1.0** 升级至 0.1.4 时，会依次执行 0.1.1 至 0.1.4 的升级脚本。0.1.1 增强了元数据中对源表与存储表的物理关系对象绑定（`regclass`），避免跨 schema 或 `search_path` 污染风险。请在维护窗口内按事务执行：
 
 ```sql
 BEGIN;
 
 -- 1. 更新扩展定义
-ALTER EXTENSION geometry_pyramid UPDATE TO '0.1.3';
+ALTER EXTENSION geometry_pyramid UPDATE TO '0.1.4';
 
 -- 2. 补齐物理对象绑定（将 schema 与表名替换为实际值）
 UPDATE public.geometry_pyramid_catalog
@@ -425,6 +425,12 @@ END $$;
 COMMIT;
 ```
 
+### 升级后的备份与重建
+
+- 更新后执行完整的 `pg_dump`，备份将包含 `public.geometry_pyramid_catalog` 和 `public.geometry_pyramid_stats`。在目标库安装匹配的扩展文件，并一起恢复源表和瓦片表所在的 schema。旧备份中已遗漏的元数据无法通过升级找回。
+- 若旧版范围刷新可能留下边界残片，或预投影采样使用过 `0007` 这类数值文本主键，对受影响的金字塔执行一次 `SELECT ST_UpdatePyramid('pyramid_name', '');` 全量重建。采样按原文计算，瓦片要素 ID 仍按 bigint 编码。
+- 新建金字塔时，将可写的持久 schema 放在 `search_path` 首位。增量刷新在舍入边界附近可能多处理相邻瓦片。统计表存在已启用的触发器或规则时，构建留在调用会话。若排队的 DDL 导致后台进程取锁失败，旧瓦片保持可读，待 DDL 完成后重试。
+
 ---
 
 ## ⚙️ 配置参数完全参考
@@ -443,7 +449,7 @@ COMMIT;
 | `attributes` | string[] | `[]` | 数组 | 写入 MVT Feature 属性表的源表字段名列表 |
 | `dynamicBeyondMaxZoom` | boolean | `true` | true / false | 请求层级超出 `maxZoom` 时是否允许实时切片兜底 |
 | `splitSize` | integer | `0` | ≥ 0 | 稀疏瓦片延迟切片阈值。0 表示物化所有非空瓦片；>0 时要素数低于该值的瓦片改为请求时实时生成 |
-| `parallel` | integer | `1` | 0 ~ 32 | 构建并发度。1 为单进程串行；0 为系统自动判定；>1 启动后台 Worker 并发构建 |
+| `parallel` | integer | `1` | 0 ~ 32 | 请求的构建并发度。0 表示自动选择，1 表示串行，大于 1 时允许后台进程参与。未满足并行条件时在调用会话中构建。 |
 | `buildTimeoutMs` | integer | `0` | ≥ 0 | 每个缩放级别的一轮构建或并行预处理等待后台进程的毫秒数。0 表示关闭此超时 |
 | `preparedBuild` | boolean | `false` | true / false | 切片前是否预先投影并物化源数据，推荐大数据集开启 |
 | `featureDrivenEnum` | boolean | `false` | true / false | 是否启用基于要素包围盒的瓦片网格枚举（需 `preparedBuild: true`） |

@@ -4,6 +4,13 @@ All notable changes to `geometry_pyramid` are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/), and the project targets pgrx 0.18
 / PostgreSQL 15–18 / PostGIS 3.1+ with MVT support.
 
+## [Unreleased]
+
+- Include catalog and statistics rows in full logical dumps after installation or an upgrade to 0.1.4. Earlier dumps cannot recover rows that were never exported.
+- Cover rounded tile edges on refresh and hash original feature ID text consistently in prepared builds. Rebuild pyramids affected by stale edges or numeric text sampling once after upgrading.
+- Run builds locally when statistics triggers or rules can change the source. Workers fail promptly if queued DDL prevents an input lock. Retry after the DDL completes.
+- Require a permanent output schema for new tile tables.
+
 ## [0.1.3] - 2026-11-13
 
 - Support PostgreSQL 15–18 only. Remove PostgreSQL 13/14 Cargo features, manual CI selections and build targets; reject unsupported major versions in the packager, installers and release-set verifier.

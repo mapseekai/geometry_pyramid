@@ -143,11 +143,11 @@ DROP TABLE gp_quickstart;
 The release workflow builds **20 native packages**: PostgreSQL **15–18** on
 Ubuntu 24.04 (x86_64 and ARM64), macOS 15 (Intel and Apple Silicon), and Windows
 Server 2022 (x86_64). Each job validates the packaged installer, a fresh database,
-and upgrades from 0.1.0 and 0.1.2 before its artifact can be published. See the
+and upgrades from 0.1.0, 0.1.2 and 0.1.3 followed by a logical restore. See the
 [cross-platform packaging and installation guide](docs/packaging.md) for the
 matrix, manual workflow filters, package names, and `pg_config`-based installers.
 
-Starting with **0.1.3**, PostgreSQL 13 and 14 are not supported and no new packages are built for them. The [v0.1.2 assets](https://github.com/mapseekai/geometry_pyramid/releases/tag/v0.1.2) remain available as historical releases, not current support. Upgrade an older PostgreSQL server to 15–18 before installing 0.1.3.
+Starting with **0.1.3**, PostgreSQL 13 and 14 are not supported and no new packages are built for them. The [v0.1.2 assets](https://github.com/mapseekai/geometry_pyramid/releases/tag/v0.1.2) remain available as historical releases, not current support. Upgrade an older PostgreSQL server to 15–18 before installing 0.1.4.
 
 ### Prerequisites
 
@@ -193,7 +193,7 @@ sudo cp -r ./dist/* /
 Verify in database:
 ```sql
 CREATE EXTENSION geometry_pyramid;
-SELECT geometry_pyramid_version(); -- Returns 0.1.3
+SELECT geometry_pyramid_version(); -- Returns 0.1.4
 ```
 
 ---
@@ -350,7 +350,7 @@ For multi-million feature datasets, apply the following recommended tuning confi
 }
 ```
 
-1. **`parallel: 4 ~ 16`**: Utilizes PostgreSQL background workers for concurrent zoom-level slicing.
+1. **`parallel: 4 ~ 16`** requests concurrent slicing. PostgreSQL workers share the work when the source, session and workload qualify.
 2. **`preparedBuild: true`**: Pre-projects source geometries to Web Mercator (3857), eliminating repetitive coordinate transformations per tile.
 3. **`splitSize: 50 ~ 200`**: Omits physical storage of sparse tiles, deferring them to live slicing upon user request.
 4. **`featureDrivenEnum: true`**: Directly enumerates impacted tiles from feature bounding boxes instead of scanning the full grid.
@@ -381,21 +381,21 @@ SELECT ST_DropPyramid('osm_roads_pyr');
 
 ### 7. Upgrading existing databases
 
-Stop active extension work, install the matching 0.1.3 package and reconnect database sessions before upgrading each database. On Windows, stop the PostgreSQL service before replacing a loaded DLL.
+Take a full backup including both metadata tables and verify it before upgrading. On 0.1.3 and earlier, save their rows separately or use a physical backup. Stop active extension work, install the matching 0.1.4 package and reconnect database sessions before upgrading each database. On Windows, stop the PostgreSQL service before replacing a loaded DLL.
 
-For an existing **0.1.1 or 0.1.2** database on PostgreSQL 15–18, no catalog migration or tile rebuild is needed:
+For **0.1.1 through 0.1.3** on PostgreSQL 15–18, run the following in each database. Existing relation bindings are preserved.
 
 ```sql
-ALTER EXTENSION geometry_pyramid UPDATE TO '0.1.3';
-SELECT geometry_pyramid_version(); -- Returns 0.1.3
+ALTER EXTENSION geometry_pyramid UPDATE TO '0.1.4';
+SELECT geometry_pyramid_version(); -- Returns 0.1.4
 ```
 
-For **0.1.0**, the upgrade to 0.1.3 includes the 0.1.1 migration, which binds source and storage tables to concrete database object references (`regclass`), preventing `search_path` hijacking. Execute this in an atomic transaction:
+For **0.1.0**, the upgrade to 0.1.4 includes the 0.1.1 migration, which binds source and storage tables to concrete database object references (`regclass`), preventing `search_path` hijacking. Execute this in an atomic transaction:
 
 ```sql
 BEGIN;
 
-ALTER EXTENSION geometry_pyramid UPDATE TO '0.1.3';
+ALTER EXTENSION geometry_pyramid UPDATE TO '0.1.4';
 
 -- Update relation bindings (replace with actual schema and table names)
 UPDATE public.geometry_pyramid_catalog
@@ -417,6 +417,12 @@ END $$;
 COMMIT;
 ```
 
+### Backup and rebuild after upgrading
+
+- A full `pg_dump` taken after the update includes `public.geometry_pyramid_catalog` and `public.geometry_pyramid_stats`. Restore the source and tile schemas together into a database with matching extension files. Earlier dumps cannot recover metadata they omitted.
+- Rebuild affected pyramids once with `SELECT ST_UpdatePyramid('pyramid_name', '');` if previous extent refreshes left stale edges or prepared sampling used numeric text IDs such as `0007`. Sampling now hashes the source text. The encoded feature ID remains a bigint.
+- Put a writable permanent schema first in `search_path` for new pyramids. Incremental refresh can include extra neighbours at rounded boundaries. Enabled triggers or rules on the statistics table keep builds in the calling session. If queued DDL prevents a worker from locking its input, retry after the DDL completes. The previous publication stays readable.
+
 ---
 
 ## ⚙️ Configuration Reference
@@ -435,7 +441,7 @@ Supported options for the `config_json` argument in `ST_BuildPyramid`:
 | `attributes` | string[] | `[]` | Array | Source column names to encode into MVT attributes |
 | `dynamicBeyondMaxZoom` | boolean | `true` | true / false | Fall back to live slicing when zoom > maxZoom |
 | `splitSize` | integer | `0` | ≥ 0 | Sparse tile threshold. 0 materializes all non-empty tiles; >0 defers sparse tiles to live slicing |
-| `parallel` | integer | `1` | 0 ~ 32 | Build concurrency (0 = auto, 1 = serial, >1 = worker pool) |
+| `parallel` | integer | `1` | 0 ~ 32 | Requested build concurrency. 0 selects automatically, 1 runs serially, and higher values allow workers on eligible builds. Other builds run in the calling session. |
 | `buildTimeoutMs` | integer | `0` | ≥ 0 | Milliseconds to wait for workers in a zoom round or for parallel source preparation. 0 disables this timeout |
 | `preparedBuild` | boolean | `false` | true / false | Pre-transform source geometries before slicing |
 | `featureDrivenEnum` | boolean | `false` | true / false | Enumerate candidate tiles from feature bounding boxes |

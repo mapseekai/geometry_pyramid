@@ -5,6 +5,8 @@
 /upgrade-baseline
 /upgrade-previous
 /previous-package
+/upgrade-v013
+/v013-package
 **/*.rs.bk
 *.iml
 .idea/
