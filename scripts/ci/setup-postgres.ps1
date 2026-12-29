@@ -50,13 +50,13 @@ if (-not $env:RUNNER_TEMP) {
 $pgMajor = $env:GP_PG_MAJOR
 Export-CiEnvironment 'GP_PG_MAJOR' $pgMajor
 Export-CiEnvironment 'PG_PG_MAJOR' $pgMajor
-# Versions and vendor-published MD5 sums were checked on 2026-11-12. OSGeo
-# publishes MD5 sidecars for these bundles; SHA256 is also recorded below.
+# OSGeo moves superseded bundles to archive/ and can rebuild a ZIP in place.
+# Pin the exact bytes checked against OSGeo's sidecars on 2026-12-29.
 $postgisBundles = @{
-    '15' = @{ Version = '3.6.2'; Md5 = 'aa4810d34833d7831ec806dd70ba6c3d' }
-    '16' = @{ Version = '3.6.2'; Md5 = '6730107131c29b7ff9a36702f736007b' }
-    '17' = @{ Version = '3.6.2'; Md5 = 'faca768cc580c4ab2eef621be05b408e' }
-    '18' = @{ Version = '3.7.0'; Md5 = '2e5fccfe6d4d20c799dc235251404cf6' }
+    '15' = @{ Version = '3.6.2'; Directory = 'pg15/archive'; Sha256 = '520c3fd7ebf95050d8d89dc1b626f4f43111a3d726f60b73bbbbbd95784688eb' }
+    '16' = @{ Version = '3.6.2'; Directory = 'pg16/archive'; Sha256 = '9f4e8a30d69ed7cc0088dd3d218ac65bd4e26aa5b7bffcb2ebd7dcb74a4ff2a6' }
+    '17' = @{ Version = '3.6.2'; Directory = 'pg17/archive'; Sha256 = '7ba180ee2a352987b9a2f194673652c59483b55852295ccf401dceccd8765425' }
+    '18' = @{ Version = '3.7.0'; Directory = 'pg18'; Sha256 = 'c24d2407b4a5b8a7511d8e6f400de0bac8c214d93323b409516eab89bb474077' }
 }
 $bundle = $postgisBundles[$pgMajor]
 $workDir = Join-Path $env:RUNNER_TEMP "geometry-pyramid-pg$pgMajor-$([Guid]::NewGuid().ToString('N'))"
@@ -102,12 +102,12 @@ $archiveName = "postgis-bundle-pg$pgMajor-$($bundle.Version)x64.zip"
 $archivePath = Join-Path $workDir $archiveName
 $downloaded = $false
 foreach ($baseUrl in @('https://download-cache.osgeo.org/postgis/windows', 'https://download.osgeo.org/postgis/windows')) {
-    $downloadUrl = "$baseUrl/pg$pgMajor/$archiveName"
+    $downloadUrl = "$baseUrl/$($bundle.Directory)/$archiveName"
     try {
         Invoke-WebRequest -Uri $downloadUrl -OutFile $archivePath -TimeoutSec 240 -MaximumRetryCount 2 -RetryIntervalSec 3
-        $archiveMd5 = (Get-FileHash -LiteralPath $archivePath -Algorithm MD5).Hash.ToLowerInvariant()
-        if ($archiveMd5 -ne $bundle.Md5) {
-            throw "PostGIS checksum mismatch: expected $($bundle.Md5), received $archiveMd5"
+        $archiveSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($archiveSha256 -ne $bundle.Sha256) {
+            throw "PostGIS checksum mismatch: expected $($bundle.Sha256), received $archiveSha256"
         }
         $downloaded = $true
         break
@@ -118,7 +118,6 @@ foreach ($baseUrl in @('https://download-cache.osgeo.org/postgis/windows', 'http
 if (-not $downloaded) {
     throw "Could not download and verify $archiveName from OSGeo."
 }
-$archiveSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
 Export-CiEnvironment 'GP_POSTGIS_ARCHIVE_SHA256' $archiveSha256
 Write-Host "PostGIS archive SHA256: $archiveSha256"
 

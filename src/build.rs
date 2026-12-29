@@ -107,9 +107,12 @@ fn plain_worker_source(
     Spi::get_one_with_args::<bool>(
         "SELECT c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity
          AND NOT c.relhassubclass AND pg_catalog.has_table_privilege(c.oid,'UPDATE,DELETE,TRUNCATE')
+         AND pg_catalog.has_table_privilege(c.oid,'SELECT')
          AND NOT EXISTS (SELECT FROM pg_catalog.pg_event_trigger WHERE evtenabled<>'D' AND evtevent IN ('ddl_command_start','ddl_command_end'))
-         AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger WHERE tgrelid=$2 AND tgenabled<>'D')
-         AND NOT EXISTS (SELECT FROM pg_catalog.pg_rewrite WHERE ev_class=$2)
+         AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger
+             WHERE tgrelid IN ($2,'public.geometry_pyramid_stats'::regclass) AND tgenabled<>'D')
+         AND NOT EXISTS (SELECT FROM pg_catalog.pg_rewrite
+             WHERE ev_class IN ($2,'public.geometry_pyramid_stats'::regclass) AND ev_enabled<>'D')
          AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute a
              WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND (
                a.attgenerated='v' OR
@@ -201,6 +204,11 @@ pub fn build(
             && unsafe {
                 pg_sys::ConditionalLockRelationOid(source.oid.into(), pg_sys::ShareLock as i32)
             };
+        if locked {
+            // Stats cleanup can fire caller-local writes just like output DELETE.
+            // Hold its write lock across the final hook check and cleanup.
+            Spi::run("LOCK TABLE ONLY public.geometry_pyramid_stats IN ROW EXCLUSIVE MODE")?;
+        }
         let eligible = locked && plain_worker_source(source, output, src)?;
         if eligible {
             bounds = source_bbox(src.source_table, src.geom_column, cfg.tile_srs)?;
@@ -279,13 +287,19 @@ pub(crate) fn rebuild_local(src: PyramidSource, output: &Relation) -> Result<i64
 }
 
 pub(crate) fn build_rect(cfg: &PyramidConfig, z: u8, bbox: Bbox) -> TileRect {
-    let pad = f64::from(cfg.tile_extend) * cfg.pixel_size_m(z);
+    // PostGIS && compares outward-rounded float4 boxes. Starting from a
+    // nearest float, step out once for the feature and once for the tile.
+    // Also cover cancellation in the inverse grid calculation near zero.
+    let pad = f64::from(cfg.tile_extend) * cfg.pixel_size_m(z)
+        + 4.0 * f64::EPSILON * crate::config::WEBMERC_FULL_SPAN_M;
+    let lower = |m: f64| f64::from((m as f32).next_down().next_down()) - pad;
+    let upper = |m: f64| f64::from((m as f32).next_up().next_up()) + pad;
     TileRect::intersecting_bbox_m(
         z,
-        bbox.xmin - pad,
-        bbox.ymin - pad,
-        bbox.xmax + pad,
-        bbox.ymax + pad,
+        lower(bbox.xmin),
+        lower(bbox.ymin),
+        upper(bbox.xmax),
+        upper(bbox.ymax),
     )
 }
 
@@ -1082,19 +1096,20 @@ pub(crate) fn prepared_attribute_projections(cfg: &PyramidConfig, src_alias: &st
     Attributes::all(cfg).source(src_alias)
 }
 
-pub(crate) fn sample_key_projections_for(cfg: &PyramidConfig, src_alias: &str) -> String {
+fn source_sample_key(key: &str, fid_column: &str) -> String {
+    let column = if key == "fid" { fid_column } else { key };
+    format!(r#"src."{column}"::text"#)
+}
+
+pub(crate) fn sample_key_projections_for(cfg: &PyramidConfig, fid_column: &str) -> String {
     let mut s = String::new();
     for (rule_idx, rule) in cfg.build_rules.iter().enumerate() {
-        if let Some(sample) = &rule.sample {
+        if let Some(sample) = rule.sample.as_ref().filter(|sample| sample.rate < 100.0) {
             for (key_idx, key) in sample.key.iter().enumerate() {
-                if key == "fid" {
-                    continue;
-                }
-                write!(
-                    &mut s,
-                    r#", {src_alias}."{key}"::text AS _gp_sample_{rule_idx}_{key_idx}"#
-                )
-                .expect("write to String");
+                // Encoding casts to bigint, but sampling must retain e.g. "0007".
+                let expr = source_sample_key(key, fid_column);
+                write!(&mut s, ", {expr} AS _gp_sample_{rule_idx}_{key_idx}")
+                    .expect("write to String");
             }
         }
     }
@@ -1132,20 +1147,8 @@ pub(crate) enum RuleTarget<'a> {
 
 fn sample_key_expr(rule_idx: usize, key_idx: usize, key: &str, target: RuleTarget<'_>) -> String {
     match target {
-        RuleTarget::Prepared => {
-            if key == "fid" {
-                "prep_src.fid::text".to_string()
-            } else {
-                format!("prep_src._gp_sample_{rule_idx}_{key_idx}")
-            }
-        }
-        RuleTarget::Source { fid_column, .. } => {
-            if key == "fid" {
-                format!(r#"src."{fid_column}"::text"#)
-            } else {
-                format!(r#"src."{key}"::text"#)
-            }
-        }
+        RuleTarget::Prepared => format!("prep_src._gp_sample_{rule_idx}_{key_idx}"),
+        RuleTarget::Source { fid_column, .. } => source_sample_key(key, fid_column),
     }
 }
 
@@ -2140,13 +2143,14 @@ mod tests {
     }
 
     #[test]
-    fn sample_key_projection_includes_non_fid_keys() {
+    fn sample_key_projection_preserves_fid_text_and_custom_keys() {
         let cfg = PyramidConfig::parse(
             r#"{"buildRules":[{"minZoom":0,"maxZoom":4,
                 "sample":{"rate":25,"key":["fid","kind"]}}]}"#,
         )
         .unwrap();
-        let inner = sample_key_projections_for(&cfg, "src");
+        let inner = sample_key_projections_for(&cfg, "gid");
+        assert!(inner.contains(r#"src."gid"::text AS _gp_sample_0_0"#));
         assert!(inner.contains(r#"src."kind"::text AS _gp_sample_0_1"#));
         assert!(!inner.contains(r#"src."fid"::text AS _gp_sample_0_0"#));
     }
@@ -2183,7 +2187,7 @@ mod tests {
         .unwrap();
         let clause = rules_clause_for_zoom(&cfg, 2, RuleTarget::Prepared);
         assert!(clause.contains("AND prep_src._gp_rule_0"));
-        assert!(clause.contains("prep_src.fid::text"));
+        assert!(clause.contains("prep_src._gp_sample_0_0"));
         assert!(clause.contains("prep_src._gp_sample_0_1"));
     }
 

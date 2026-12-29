@@ -1,6 +1,12 @@
 -- Run with psql -X -v ON_ERROR_STOP=1 in a disposable, trust-authenticated PostgreSQL
 -- database with the extension installed. These tests require real connections.
 SELECT current_user AS admin \gset
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_extension WHERE extname='geometry_pyramid'
+        AND extconfig @> ARRAY['public.geometry_pyramid_catalog'::regclass::oid,
+                                'public.geometry_pyramid_stats'::regclass::oid])
+    THEN RAISE EXCEPTION 'fresh installation is missing backup registrations'; END IF;
+END $$;
 CREATE ROLE gp_gate_login LOGIN;
 CREATE ROLE gp_gate_group NOLOGIN;
 GRANT gp_gate_group TO gp_gate_login;
@@ -113,6 +119,28 @@ DO $$ BEGIN
     IF ST_Tile('gate_tx',4,3,4) IS NULL THEN RAISE EXCEPTION 'write from output trigger disappeared'; END IF;
 END $$;
 DROP TRIGGER add_source_point ON _gp_tiles_gate_tx;
+
+-- Stats cleanup runs before a prepared worker would read the source.
+DELETE FROM points WHERE id=51;
+CREATE TRIGGER add_stats_point AFTER DELETE ON public.geometry_pyramid_stats
+    FOR EACH STATEMENT EXECUTE FUNCTION add_point();
+SELECT ST_BuildPyramid('points','geom','id','{"name":"gate_tx","sourceSRS":3857,"minZoom":4,"maxZoom":4,"parallel":4,"preparedBuild":true}');
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM points WHERE id=51) OR ST_Tile('gate_tx',4,3,4) IS NULL
+       THEN RAISE EXCEPTION 'write from stats trigger disappeared'; END IF;
+END $$;
+DROP TRIGGER add_stats_point ON public.geometry_pyramid_stats;
+
+DELETE FROM points WHERE id=51;
+CREATE RULE add_stats_point AS ON DELETE TO public.geometry_pyramid_stats
+    DO ALSO INSERT INTO gp_gate.points VALUES(51,ST_Centroid(ST_TileEnvelope(4,3,4)));
+SELECT ST_BuildPyramid('points','geom','id','{"name":"gate_tx","sourceSRS":3857,"minZoom":4,"maxZoom":4,"parallel":4,"preparedBuild":true}');
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM points WHERE id=51) OR ST_Tile('gate_tx',4,3,4) IS NULL
+       THEN RAISE EXCEPTION 'write from stats rule disappeared'; END IF;
+END $$;
+DROP RULE add_stats_point ON public.geometry_pyramid_stats;
+
 -- A rejected publication exposes the committed prepared table and real worker output.
 ALTER TABLE points ADD COLUMN geom_type text DEFAULT 'user-geometry-type';
 ALTER TABLE _gp_tiles_gate_tx ADD CONSTRAINT fail_publish CHECK (z<>4) NOT VALID;
@@ -151,6 +179,24 @@ DO $$ BEGIN
     IF to_regclass('gp_gate_other._gp_tiles_gate_tx') IS NULL THEN RAISE EXCEPTION 'foreign table was dropped'; END IF;
 END $$;
 
+-- A permanent source cannot make storage in a temporary schema durable.
+CREATE TEMP TABLE init_temp_schema (id int);
+SET search_path = pg_temp, gp_gate, public;
+DO $$ BEGIN
+    PERFORM ST_BuildPyramid('points','geom','id','{"name":"gate_temp","sourceSRS":3857,"minZoom":0,"maxZoom":0}');
+    RAISE EXCEPTION 'accepted temporary output schema';
+EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM NOT LIKE '%permanent schema%' THEN RAISE; END IF;
+END $$;
+\connect - :admin
+SET search_path = gp_gate, public;
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM geometry_pyramid_catalog WHERE pyramid_name='gate_temp')
+       OR EXISTS (SELECT FROM geometry_pyramid_stats WHERE pyramid_name='gate_temp')
+       THEN RAISE EXCEPTION 'temporary storage left persistent metadata'; END IF;
+END $$;
+SELECT ST_BuildPyramid('points','geom','id','{"name":"gate_temp","sourceSRS":3857,"minZoom":0,"maxZoom":0}');
+SELECT ST_DropPyramid('gate_temp');
 SET search_path = public;
 DROP SCHEMA gp_gate_other, gp_gate CASCADE;
 REVOKE ALL ON public.geometry_pyramid_catalog, public.geometry_pyramid_stats FROM gp_gate_group;

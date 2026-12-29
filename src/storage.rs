@@ -121,8 +121,13 @@ pub fn tile_table_create_sql(table: &str, stage: bool) -> String {
 }
 
 pub fn create_output(name: &str) -> Result<Relation, DbError> {
-    let schema: String = Spi::get_one("SELECT pg_catalog.current_schema()::text")?
-        .ok_or("no writable schema in the search path")?;
+    let schema: String = Spi::get_one(
+        "SELECT (SELECT nspname::text FROM pg_catalog.pg_namespace
+                 WHERE nspname=pg_catalog.current_schema()
+                   AND oid<>pg_catalog.pg_my_temp_schema()
+                   AND NOT pg_catalog.pg_is_other_temp_schema(oid))",
+    )?
+    .ok_or("select a writable permanent schema first in search_path for tile storage")?;
     let table = spi::quote_qualified_identifier(&schema, &tile_table_name(name));
     // CREATE without IF NOT EXISTS is also the atomic ownership check.
     Spi::run(&tile_table_create_sql(&table, false))?;

@@ -311,6 +311,12 @@ pub extern "C-unwind" fn gp_worker_main(_arg: pg_sys::Datum) {
     }
 }
 
+/// A queued exclusive DDL lock can itself be waiting for the coordinator.
+/// Never queue behind it while the coordinator is waiting for our IPC.
+pub(crate) fn read_lock_sql(qualified_table: &str) -> String {
+    format!("LOCK TABLE ONLY {qualified_table} IN ACCESS SHARE MODE NOWAIT")
+}
+
 fn run_job(job: &Job) -> Result<(), Box<dyn Error + Send + Sync>> {
     match &job.mode {
         WorkerMode::CreateStage { table, ddl } => BackgroundWorker::transaction(|| {
@@ -356,9 +362,11 @@ fn run_job(job: &Job) -> Result<(), Box<dyn Error + Send + Sync>> {
                 Some(p) => BuildPath::Prepared(p),
                 None => BuildPath::Source,
             };
+            let read_lock = read_lock_sql(prepared_table.as_deref().unwrap_or(source_table));
             for rect in strips {
                 let result: Result<i64, pgrx::spi::Error> = BackgroundWorker::transaction(|| {
                     job.apply_settings()?;
+                    Spi::run(&read_lock)?;
                     crate::build::build_zoom_level_dispatch(src, storage_table, rect, knobs, path)
                 });
                 result?;

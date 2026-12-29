@@ -3426,6 +3426,179 @@ mod tests {
     }
 
     #[pg_test]
+    fn incremental_refresh_covers_rounded_tile_edges() {
+        Spi::run(
+            "CREATE TABLE edge_points(id int, geom geometry(Point,3857), label text);
+            INSERT INTO edge_points VALUES
+              (2, ST_SetSRID(ST_Point(-17000000,-17000000),3857), 'sw'),
+              (3, ST_SetSRID(ST_Point(17000000,17000000),3857), 'ne')",
+        )
+        .unwrap();
+        // Both an exact grid line with an inexact inverse and a point just
+        // beyond a line can be encoded in both neighbours by PostGIS.
+        for (z, edge, buffer) in [
+            (3, -15_028_131.257_091_932, 0),
+            (2, 10_018_754.25, 0),
+            (2, -10_018_754.25, 0),
+            (2, 10_018_754.25 + 10_018_754.171_394_622 * 8.0 / 4096.0, 8),
+        ] {
+            for (x, y) in [(edge, 1_000_000.0), (1_000_000.0, edge)] {
+                Spi::run(&format!(
+                    r#"INSERT INTO edge_points VALUES
+                    (1,ST_SetSRID(ST_Point({x},{y}),3857),'old');
+                    SELECT ST_BuildPyramid('edge_points','geom','id',
+                    '{{"name":"round_edge","sourceSRS":3857,"minZoom":{z},"maxZoom":{z},
+                      "tileExtend":{buffer},"attributes":["label"]}}')"#
+                ))
+                .unwrap();
+                let before = decoded_stored_tiles("round_edge");
+                assert!(before.values().flatten().filter(|f| f.0 == 1).count() >= 2);
+                Spi::run(&format!(
+                    "DELETE FROM edge_points WHERE id=1;
+                    SELECT ST_UpdatePyramidByExtent('round_edge',{x},{y},{x},{y},3857)"
+                ))
+                .unwrap();
+                let deleted = decoded_stored_tiles("round_edge");
+                Spi::run("SELECT ST_UpdatePyramid('round_edge','')").unwrap();
+                assert_eq!(
+                    deleted,
+                    decoded_stored_tiles("round_edge"),
+                    "delete {x},{y}"
+                );
+                Spi::run(&format!(
+                    "INSERT INTO edge_points VALUES
+                    (1,ST_SetSRID(ST_Point({x},{y}),3857),'new');
+                    SELECT ST_UpdatePyramid('round_edge','id=1')"
+                ))
+                .unwrap();
+                let inserted = decoded_stored_tiles("round_edge");
+                Spi::run("SELECT ST_UpdatePyramid('round_edge','')").unwrap();
+                assert_eq!(
+                    inserted,
+                    decoded_stored_tiles("round_edge"),
+                    "insert {x},{y}"
+                );
+                Spi::run(&format!(
+                    "UPDATE edge_points SET geom=ST_SetSRID(ST_Point({},{}),3857) WHERE id=1;
+                     SELECT ST_UpdatePyramidByExtent('round_edge',{x},{y},{x},{y},3857);
+                     SELECT ST_UpdatePyramid('round_edge','id=1')",
+                    -x, -y
+                ))
+                .unwrap();
+                let moved = decoded_stored_tiles("round_edge");
+                Spi::run("SELECT ST_UpdatePyramid('round_edge','')").unwrap();
+                assert_eq!(moved, decoded_stored_tiles("round_edge"), "move {x},{y}");
+                Spi::run("DELETE FROM edge_points WHERE id=1").unwrap();
+            }
+        }
+    }
+
+    #[pg_test]
+    fn world_corner_refresh_leaves_distant_tiles_untouched() {
+        Spi::run("CREATE TABLE corner_points AS SELECT 2 id, ST_Centroid(ST_TileEnvelope(24,12,12)) geom").unwrap();
+        let corner = crate::tile_rect::WEBMERC_HALF_EXTENT;
+        let distant_id = || {
+            Spi::get_one::<i64>("SELECT id FROM _gp_tiles_corner WHERE x=12 AND y=12")
+                .unwrap()
+                .unwrap()
+        };
+        for buffer in [0, 8] {
+            for change in [
+                "DELETE FROM corner_points WHERE id=1",
+                "UPDATE corner_points SET geom=ST_Translate(geom,8,-8) WHERE id=1",
+            ] {
+                Spi::run(&format!(r#"INSERT INTO corner_points VALUES
+                    (1,ST_SetSRID(ST_Point(-{corner},{corner}),3857));
+                    SELECT ST_BuildPyramid('corner_points','geom','id',
+                    '{{"name":"corner","sourceSRS":3857,"minZoom":24,"maxZoom":24,"tileExtend":{buffer}}}')"#)).unwrap();
+                assert_eq!(decoded_stored_tiles("corner")[&(24, 0, 0)][0].0, 1);
+                let sentinel = distant_id();
+                Spi::run(&format!("{change};
+                    SELECT ST_UpdatePyramidByExtent('corner',-{corner},{corner}-8,-{corner}+8,{corner},3857)")).unwrap();
+                assert_eq!(distant_id(), sentinel, "unexpected full rebuild");
+                let refreshed = decoded_stored_tiles("corner");
+                assert!(!refreshed.contains_key(&(24, 0, 0)));
+                Spi::run("SELECT ST_UpdatePyramid('corner','')").unwrap();
+                assert_eq!(
+                    refreshed,
+                    decoded_stored_tiles("corner"),
+                    "{change}, buffer={buffer}"
+                );
+                Spi::run("DELETE FROM corner_points WHERE id=1").unwrap();
+            }
+        }
+    }
+
+    #[pg_test]
+    fn prepared_sampling_uses_the_original_fid_text() {
+        Spi::run(
+            "CREATE TABLE sample_points AS SELECT i AS num, lpad(i::text,4,'0') AS code,
+            i::text AS label, ST_SetSRID(ST_Point(1000,1000),3857) AS geom
+            FROM generate_series(1,100) AS i",
+        )
+        .unwrap();
+        for key in ["code", "num"] {
+            let build = |prepared: bool, split: u32| {
+                Spi::run(&format!(
+                    r#"SELECT ST_BuildPyramid('sample_points','geom','{key}',
+                    '{{"name":"sample_ids","sourceSRS":3857,"minZoom":0,"maxZoom":0,
+                      "attributes":["label"],"preparedBuild":{prepared},"splitSize":{split},
+                      "buildRules":[{{"minZoom":0,"maxZoom":0,"sample":{{"rate":50}}}}]}}')"#
+                ))
+                .unwrap();
+            };
+            build(false, 0);
+            let expected = decoded_stored_tiles("sample_ids");
+            let features = &expected[&(0, 0, 0)];
+            assert!((1..100).contains(&features.len()));
+            build(true, 0);
+            assert_eq!(
+                decoded_stored_tiles("sample_ids"),
+                expected,
+                "prepared {key}"
+            );
+            Spi::run("SELECT ST_UpdatePyramid('sample_ids','num=1')").unwrap();
+            assert_eq!(
+                decoded_stored_tiles("sample_ids"),
+                expected,
+                "refresh {key}"
+            );
+            build(true, 101);
+            assert!(decoded_stored_tiles("sample_ids").is_empty());
+            let dynamic = tile_bytes("SELECT ST_Tile('sample_ids',0,0,0)");
+            assert_eq!(&decoded_mvt_features(&dynamic), features, "dynamic {key}");
+            Spi::run("SELECT ST_DropPyramid('sample_ids')").unwrap();
+        }
+        // A single-cell build cannot select either feature-major path.
+        Spi::run(
+            "INSERT INTO sample_points VALUES
+            (101,'0101','nw',ST_SetSRID(ST_Point(-16000000,16000000),3857)),
+            (102,'0102','se',ST_SetSRID(ST_Point(16000000,-16000000),3857))",
+        )
+        .unwrap();
+        let mut reference = None;
+        for (points, driven) in [(false, false), (true, false), (false, true)] {
+            let cfg = serde_json::json!({
+                "name":"sample_ids","sourceSRS":3857,"minZoom":6,"maxZoom":6,
+                "preparedBuild":points || driven,"featureMajorPoints":points,
+                "featureMajorMinZoom":0,"featureDrivenEnum":driven,"attributes":["label"],
+                "buildRules":[{"minZoom":6,"maxZoom":6,"sample":{"rate":50}}]
+            });
+            Spi::run(&format!(
+                "SELECT ST_BuildPyramid('sample_points','geom','code','{cfg}')"
+            ))
+            .unwrap();
+            let tiles = decoded_stored_tiles("sample_ids");
+            assert!(!tiles.is_empty());
+            if let Some(expected) = &reference {
+                assert_eq!(&tiles, expected, "{cfg}");
+            } else {
+                reference = Some(tiles);
+            }
+        }
+    }
+
+    #[pg_test]
     fn incremental_refresh_matches_full_build_at_buffer_boundaries() {
         Spi::run("CREATE EXTENSION IF NOT EXISTS postgis").unwrap();
         Spi::run("CREATE TABLE _gp_buffer_src (id bigint, geom geometry(Point,3857), label text)")

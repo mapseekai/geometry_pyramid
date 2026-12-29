@@ -35,6 +35,11 @@ CREATE TABLE IF NOT EXISTS geometry_pyramid_stats (
 COMMENT ON TABLE geometry_pyramid_stats IS
     'Per-zoom build statistics for pyramids managed by geometry_pyramid.';
 
+-- These extension members start empty. Preserve their user data alongside
+-- the ordinary tile tables, including symbolic regclass bindings.
+SELECT pg_catalog.pg_extension_config_dump('public.geometry_pyramid_catalog', '');
+SELECT pg_catalog.pg_extension_config_dump('public.geometry_pyramid_stats', '');
+
 CREATE OR REPLACE FUNCTION public.ST_Pyramids()
 RETURNS TABLE (name text, source_table text, built_at timestamptz, tile_count bigint)
 LANGUAGE sql STABLE AS $$

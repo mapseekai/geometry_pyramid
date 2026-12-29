@@ -59,7 +59,7 @@ pub(crate) fn prepare_source_for_build(
     let attrs_inner = format!(
         "{}{}",
         crate::build::prepared_attribute_projections(src.cfg, "src"),
-        crate::build::sample_key_projections_for(src.cfg, "src")
+        crate::build::sample_key_projections_for(src.cfg, src.fid_column)
     );
     let rules_inner = crate::build::rule_projections_for(src.cfg);
 
@@ -101,13 +101,15 @@ pub(crate) fn prepare_source_committed(
     let attrs_inner = format!(
         "{}{}",
         crate::build::prepared_attribute_projections(src.cfg, "src"),
-        crate::build::sample_key_projections_for(src.cfg, "src")
+        crate::build::sample_key_projections_for(src.cfg, src.fid_column)
     );
     let rules_inner = crate::build::rule_projections_for(src.cfg);
 
     // One autonomous script: tile_srs is inlined (a validated i32, injection-safe)
     // because the autonomous executor runs raw SQL without bind parameters.
-    let mut script = create_table_committed_sql(
+    let mut script = crate::worker::read_lock_sql(src.source_table);
+    script.push(';');
+    script.push_str(&create_table_committed_sql(
         &table,
         src.source_table,
         src.geom_column,
@@ -115,7 +117,7 @@ pub(crate) fn prepare_source_committed(
         &attrs_inner,
         &rules_inner,
         src.cfg.tile_srs,
-    );
+    ));
     if options.create_geom_tile_index {
         script.push(';');
         script.push_str(&create_index_sql(&table));

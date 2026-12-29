@@ -91,6 +91,12 @@ jobs:
           ref: 3b789b57a2e0af4beb9346505fa1adc60365af37 # v0.1.2
           path: upgrade-previous
           persist-credentials: false
+      - name: Check out the v0.1.3 upgrade baseline
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: 753e7afde571989b4fd00cc5ec68b14585c04a7c # v0.1.3
+          path: upgrade-v013
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -128,6 +134,21 @@ jobs:
           if ! cargo pgrx --version 2>/dev/null | grep -Fxq "cargo-pgrx ${PGRX_VERSION}"; then
             cargo install --locked cargo-pgrx --version "${PGRX_VERSION}" --force
           fi
+      - name: Select Homebrew formulae with Intel bottles
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          # Homebrew stopped building Intel bottles. Use the core snapshot
+          # from the August 2026 runner image era to avoid building LLVM.
+          revision=229d435d9fc7d166b417e94ce66db01d6b34cf97
+          core=$(brew --repository homebrew/core)
+          if [[ ! -d "$core/.git" ]]; then
+            git init --quiet "$core"
+            git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core.git
+          fi
+          git -C "$core" fetch --quiet --depth=1 origin "$revision"
+          git -C "$core" checkout --quiet --detach "$revision"
+          echo 'HOMEBREW_NO_INSTALL_FROM_API=1' >> "$GITHUB_ENV"
       - name: Set up PostgreSQL and PostGIS (Linux/macOS)
         if: runner.os != 'Windows'
         shell: bash

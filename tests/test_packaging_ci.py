@@ -31,14 +31,15 @@ smoke = module("package_smoke", "tests/package_smoke.py")
 
 
 class UpgradeBaselineTests(unittest.TestCase):
-    def test_smoke_exercises_both_released_baselines(self):
+    def test_smoke_exercises_released_baselines(self):
         arguments = ["package_smoke.py", "--archive", "candidate.tar.gz",
                      "--legacy-staging", "legacy", "--previous-staging", "previous",
-                     "--pg-config", "pg_config"]
+                     "--v013-staging", "v013", "--pg-config", "pg_config"]
         with patch.object(sys, "argv", arguments), patch.object(smoke, "smoke") as run:
             smoke.main()
         self.assertEqual([(call.args[1], call.args[2]) for call in run.call_args_list],
-                         [(Path("legacy"), "0.1.0"), (Path("previous"), "0.1.2")])
+                         [(Path("legacy"), "0.1.0"), (Path("previous"), "0.1.2"),
+                          (Path("v013"), "0.1.3")])
 
     def test_all_released_versions_have_a_sql_upgrade_path(self):
         version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
@@ -46,7 +47,7 @@ class UpgradeBaselineTests(unittest.TestCase):
         for script in (ROOT / "sql").glob("geometry_pyramid--*--*.sql"):
             _, before, after = script.stem.split("--")
             edges.setdefault(before, set()).add(after)
-        for baseline in ("0.1.0", "0.1.1", "0.1.2"):
+        for baseline in ("0.1.0", "0.1.1", "0.1.2", "0.1.3"):
             pending, visited = [baseline], set()
             while pending:
                 current = pending.pop()
